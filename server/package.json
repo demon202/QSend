@@ -1,17 +1,23 @@
 {
-  "name": "qsend-signal",
-  "version": "1.0.0",
-  "description": "QSend WebRTC signaling server — stateless, no storage",
+  "name": "qsend-server",
+  "version": "2.0.0",
+  "private": true,
+  "description": "QSend signaling server: Cloudflare Worker (production) and a Node.js server for local development / self-hosting",
   "main": "index.js",
   "scripts": {
     "start": "node index.js",
-    "dev": "node --watch index.js"
+    "dev": "node --watch index.js",
+    "worker:dev": "wrangler dev",
+    "worker:deploy": "wrangler deploy"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=18"
   },
   "dependencies": {
     "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
   },
   "license": "MIT"
 }

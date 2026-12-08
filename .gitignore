@@ -1,45 +1,30 @@
-# Node
-
+# Dependencies
 node_modules/
 npm-debug.log*
 yarn-debug.log*
 
-# Environment
-
+# Secrets / environment (Cloudflare secrets belong in `wrangler secret put`, never in git)
 .env
 .env.*
+.dev.vars
 
-# Wrangler / Cloudflare
-
+# Wrangler / Cloudflare local state
 .wrangler/
-server/.wrangler/
 
-# Logs
-
+# Logs and test output
 logs/
 *.log
+test-results/
 
 # Build output
-
 dist/
 build/
 .cache/
 
-# OS files
-
+# OS / editor files
 .DS_Store
 Thumbs.db
-
-# IDE
-
 .vscode/
 .idea/
-
-# Server dependencies
-
-server/node_modules/
-
-# Temporary
-
 *.swp
 *~

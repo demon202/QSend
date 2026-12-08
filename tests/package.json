@@ -1,0 +1,12 @@
+{
+  "name": "qsend-tests",
+  "private": true,
+  "description": "End-to-end tests: two browsers transfer real files through QSend",
+  "scripts": {
+    "test": "node e2e.js"
+  },
+  "devDependencies": {
+    "playwright": "^1.49.0",
+    "ws": "^8.18.0"
+  }
+}

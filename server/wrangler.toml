@@ -1,11 +1,25 @@
 name = "qsend-signal"
 main = "cloudflare_worker.js"
-compatibility_date = "2024-09-23"
+compatibility_date = "2025-06-01"
+
+[vars]
+# Pages that may use this signaling server (comma separated, "*" = anyone).
+# "http://localhost:*" matches any local port, for development.
+ALLOWED_ORIGINS = "https://demon202.github.io,http://localhost,http://localhost:*,http://127.0.0.1:*"
+
+# Optional TURN relay for strict networks (Cloudflare Realtime → TURN Server).
+# Set as secrets, never here:
+#   npx wrangler secret put TURN_KEY_ID
+#   npx wrangler secret put TURN_KEY_API_TOKEN
 
 [[durable_objects.bindings]]
 name = "SESSIONS"
 class_name = "SessionStore"
 
+# Durable Object migrations. The live worker already has tag "v1", and wrangler
+# only applies tags newer than the deployed one, so this block is a record for
+# new deployments (the free plan requires SQLite-backed classes). Never remove
+# it; add a new [[migrations]] block with a new tag for future class changes.
 [[migrations]]
 tag = "v1"
-new_classes = ["SessionStore"]
+new_sqlite_classes = ["SessionStore"]

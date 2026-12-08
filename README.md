@@ -1,309 +1,120 @@
-# QSend: A Secure Peer-to-Peer File Transfer App
+# QSend
 
-Vibe Coding > Encrypted browser-to-browser file transfer. Files never touch any server.
+**Private peer-to-peer file transfer in the browser.** Pick files on one device, scan a QR code (or type a 6-digit code) on the other, and the files go straight from one browser to the other — end-to-end encrypted, never uploaded anywhere, no accounts, no size limit.
 
-[![Deploy Frontend](https://img.shields.io/badge/frontend-GitHub%20Pages-181717?logo=github)](https://pages.github.com)
-[![Deploy Server](https://img.shields.io/badge/server-Fly.io-8B5CF6?logo=fly)](https://fly.io)
+**Live:** https://demon202.github.io/QSend/
 
----
-
-## How It Works
-
-```
-Sender                 Signaling Server              Receiver
-  │                         │                            │
-  ├─ create session ────────►│                            │
-  │◄─ session code ──────────┤                            │
-  │                         │◄─── join(code) ────────────┤
-  ├─ SDP offer ─────────────►│                            │
-  │                         ├──── SDP offer ─────────────►│
-  │◄────────────────── SDP answer ──────────────────────--┤
-  │◄────── ICE candidates (both ways) ─────────────────── ┤
-  │                         │                            │
-  │◄══════════ WebRTC DataChannel (P2P / DTLS) ══════════►│
-  │                                                       │
-  ├─ ECDH public key ─────────────────────────────────── ►│
-  │◄──────────────────────────── ECDH public key ─────────┤
-  │  [Both derive AES-256-GCM key — server never sees it] │
-  │                                                       │
-  ├─ encrypt(chunk₀) ─────────────────────────────────── ►│
-  ├─ encrypt(chunk₁) ─────────────────────────────────── ►│
-  │  ...                                                  │
-  ├─ {sha256: "abc..."} ──────────────────────────────── ►│
-  │◄────────────────────────── {verified: true} ──────────┤
-  │                                                       │
-         [Signaling session auto-destroyed]
-```
-
-**The signaling server only ever sees:** SDP negotiation blobs and ICE candidates — no file data, no encryption keys, no metadata.
+Works between any two of: Chrome, Edge, Brave, Firefox, Opera, Samsung Internet and Safari — on Windows, macOS, Linux, Android, iPhone and iPad.
 
 ---
 
-## Security Architecture
+## Using it
 
-### Threat Model
+**Send**
+1. Open QSend and choose one or more files (or drag them in).
+2. Tap **Get share code**. A QR code, a link and a 6-digit code appear.
+3. On the other device, scan the QR code with the camera (or open the link). That's it — the transfer starts by itself.
 
-| Threat | Mitigation |
-|--------|-----------|
-| Signaling server compromise | Server never sees keys or file data (ECDH key exchange via DataChannel) |
-| Network eavesdropping | WebRTC DTLS + AES-256-GCM double encryption |
-| Chunk swap / reorder attack | Chunk index used as AES-GCM AAD (authenticated) |
-| Man-in-the-middle on signaling | ECDH keys exchanged over DataChannel after DTLS handshake |
-| File corruption in transit | SHA-256 of full file verified before download |
-| Session hijacking | 6-digit ephemeral codes, 5-minute TTL, destroyed after transfer |
-| Metadata leakage | Signaling server logs nothing; no cookies, no tracking |
-| Replay attacks | Each transfer uses fresh ECDH keypair and per-chunk random IV |
+**Receive with the code instead of the link**
+Open QSend on the receiving device and type the 6-digit code. Both screens then show **four symbols** (for example 🍒 🎸 🎂 🦄). If they are the same on both screens, tap **Symbols match** on both devices and the transfer starts. If they differ, tap **Start over** — something is interfering with the connection.
 
-### Encryption Stack
+**Saving received files**
+* Desktop and Android: files go to your Downloads folder automatically.
+* iPhone / iPad: tap **Save** (Downloads in the Files app) or **Share → Save to Photos / Save to Files**.
 
-```
-Application layer:  AES-256-GCM  (per-chunk, random 96-bit IV, chunk index as AAD)
-Key exchange:       ECDH P-256   (ephemeral, private key never extractable from SubtleCrypto)
-Transport layer:    WebRTC DTLS  (TLS 1.2/1.3 with forward secrecy)
-Integrity check:    SHA-256      (full file, streaming computation, verified before save)
-```
+**Tips**
+* Keep QSend open and the screen on on both devices until the transfer finishes (QSend asks the browser to keep the screen awake).
+* After a transfer you can add more files and send them over the same connection.
+* Very large files (more than ~1.5 GB) can fail on iPhone/iPad because Safari limits how much memory a page may use.
 
-### Chunk Wire Format
+## How it works
 
 ```
-[4 bytes: chunk index uint32]  ← authenticated (AAD in GCM)
-[12 bytes: random IV]          ← unique per chunk
-[N bytes: ciphertext]          ← AES-256-GCM encrypted plaintext
-[16 bytes: GCM auth tag]       ← tamper detection (appended by SubtleCrypto)
+   Sender browser                                         Receiver browser
+  ┌──────────────┐  WebRTC data channel (DTLS)           ┌──────────────┐
+  │   QSend      │ ═══ AES-256-GCM encrypted frames ═══▶ │   QSend      │
+  └──────┬───────┘   direct, or via TURN relay if needed └──────┬───────┘
+         │                                                      │
+         └──── WebSocket ──▶  signaling server  ◀── WebSocket ──┘
+                     (Cloudflare Worker + Durable Objects)
+                introduces the devices; never sees file data
 ```
 
-Total overhead: **16 bytes per 256 KB chunk** (0.006%)
+1. **Signaling** — the sender opens a WebSocket to the signaling server and gets a room with a 6-digit code. The receiver joins the room with the code. The server only relays the WebRTC connection setup (SDP offer/answer and ICE candidates) between the two. Each room is its own Durable Object; phones that drop the socket when the screen turns off reconnect with a resume token.
+2. **Peer-to-peer connection** — the browsers open a WebRTC data channel directly to each other (on the same Wi-Fi this stays inside your network). If a direct path is impossible (strict NAT, mobile data, corporate networks) and a TURN relay is configured, traffic is relayed — still end-to-end encrypted.
+3. **Key exchange** — over the data channel the devices run an ECDH P-256 key exchange with a commitment, derive keys with HKDF-SHA-256 and confirm them before any file data is sent.
+4. **Transfer** — files are read in 1 MiB blocks and sent as 16–64 KiB AES-256-GCM frames with counter nonces (a reordered, replayed or modified frame fails to decrypt). Flow control keeps memory use bounded; the receiver acknowledges progress and confirms each file, and its size is verified before the file is offered for saving.
 
----
+## Security
 
-## Project Structure
+| | |
+|---|---|
+| **File contents, names, sizes** | Encrypted end to end (AES-256-GCM). The signaling server and any TURN relay only ever see encrypted traffic. |
+| **Who you are connected to — link / QR** | The link contains a 128-bit secret after `#`, which browsers never send to any server. It is mixed into the key derivation, so a device that doesn't have the link cannot decrypt anything, and a tampered connection fails instead of leaking data. QSend removes the secret from the address bar after opening it. |
+| **Who you are connected to — typed code** | The two devices show 4 symbols derived from the key exchange (24 bits, protected by a commitment so an attacker can't search for a match). Both people confirm they match before anything is sent. |
+| **What the signaling server can see** | The 6-digit code, both devices' IP addresses and network candidates, timing, and the QSend version. Not file names, not sizes, not contents, not keys. |
+| **What QSend does not protect against** | A compromised device or browser; someone who gets hold of the link while it is valid (treat it like a password for 15 minutes); skipping the symbol comparison when using a typed code; and — as with any website — whoever controls the hosting of the page itself (GitHub Pages / this repository). |
 
-```
-qsend/
-├── index.html              # Single-page app UI (deployable to GitHub Pages)
-├── app.js                  # WebRTC, crypto, transfer, UI logic
-├── sw.js                   # Service worker (PWA offline shell)
-├── manifest.json           # PWA manifest (installable, share target)
-│
-├── server/
-│   ├── index.js            # Node.js WebSocket signaling server (main)
-│   ├── package.json        # Server dependencies (only: ws)
-│   └── cloudflare-worker.js # Alternative: Cloudflare Workers + Durable Objects
-│
-├── .github/
-│   └── workflows/
-│       └── deploy.yml      # Auto-deploy frontend to GitHub Pages
-│
-├── fly.toml                # Fly.io deployment config for server
-└── README.md               # This file
-```
+No cookies, no analytics, no third-party scripts or fonts: everything is served from this repository. The page sets a strict Content-Security-Policy.
 
----
+## Troubleshooting
 
-## Quick Start
+* **"The other device is running an old, cached copy of QSend."** Reload QSend on that device (on a phone close the tab and open the link again). The version is shown at the bottom of the page — both devices should show the same one.
+* **Stuck on "Connecting…" / "could not reach each other directly".** Some networks block peer-to-peer connections (guest or office Wi-Fi, some mobile networks, VPNs). Put both devices on the same Wi-Fi and turn VPNs off — or configure the TURN relay (below), which makes connections work on practically every network.
+* **"WebRTC is turned off" on iPhone.** Lockdown Mode disables WebRTC. Exclude the site: *Settings → Privacy & Security → Lockdown Mode → Configure Web Browsing*.
+* **Something else.** Open **Connection log** at the bottom of the page, tap **Copy log** on both devices and include it when you report the problem.
 
-### 1. Clone
+## Running your own copy
 
-```bash
-git clone https://github.com/your-org/qsend.git
-cd qsend
-```
+### 1. Front end (GitHub Pages)
+The site is plain static files in the repository root — no build step. *Settings → Pages → Build and deployment → Deploy from a branch → `main` / `(root)`.*
 
-### 2. Run the signaling server locally
-
+### 2. Signaling server (Cloudflare Worker)
 ```bash
 cd server
 npm install
-npm start
-# Server running on ws://localhost:8080
+npx wrangler login        # once
+npx wrangler deploy
 ```
+The free Workers plan is enough. If your worker URL is different from `wss://qsend-signal.qsend-test.workers.dev`, change `PROD_SIGNAL_URL` in `app.js` **and** the `connect-src` entries in the Content-Security-Policy in `index.html`, and set `ALLOWED_ORIGINS` in `server/wrangler.toml` to the address of your site.
 
-### 3. Open the frontend
+### 3. TURN relay (recommended)
+Without TURN, two devices that cannot reach each other directly cannot connect. Cloudflare's TURN service includes 1,000 GB per month free ($0.05/GB after that).
+1. Cloudflare dashboard → **Realtime** → **TURN Server** → **Create**. Copy the *Turn Token ID* and the *API Token*.
+2. Store them as secrets of the worker (they never go into git):
+   ```bash
+   cd server
+   npx wrangler secret put TURN_KEY_ID
+   npx wrangler secret put TURN_KEY_API_TOKEN
+   ```
+3. `https://<your-worker>/health` now reports `"relay": true`, and the app's connection log says "TURN relay available". The worker hands out short-lived credentials from `/ice`; the API token stays on the server.
+
+### Releasing a new version
+Bump the version in `version.json`, `app.js` (`VERSION`), `sw.js` (`VERSION` and the `?v=` entries) and the `?v=` query strings in `index.html`. `node tests/check.js` verifies they agree (CI runs it on every push). Open pages notice the new `version.json` and reload when idle.
+
+## Development
 
 ```bash
-# Serve from project root (not server/)
-cd ..
-npx serve .
-# Open http://localhost:3000
+cd server && npm install && npm start      # app + signaling on http://localhost:8080
 ```
+Open http://localhost:8080 in two different browsers (or one normal and one private window). To test the Cloudflare Worker locally, run `npm run worker:dev` in `server/` and open `http://localhost:8080/?signal=ws://localhost:8787`.
 
-The `app.js` auto-detects `localhost` and uses `ws://localhost:8080`.
-
----
-
-## Deployment
-
-### Frontend → GitHub Pages
-
-1. Push to your GitHub repository
-2. Go to **Settings → Pages → Source: GitHub Actions**
-3. The workflow in `.github/workflows/deploy.yml` deploys automatically on push to `main`
-
-**Before deploying:** Edit `app.js` line ~20 and replace the `SIGNAL_URL`:
-```javascript
-return isLocal ? 'ws://localhost:8080' : 'wss://YOUR-APP.fly.dev';
-//                                              ^^^^^^^^^^^^^^^^^^^^
-```
-
-### Signaling Server → Fly.io
-
+### Tests
 ```bash
-# Install Fly CLI
-curl -L https://fly.io/install.sh | sh
+cd tests && npm install && npx playwright install chromium
+npm test                                   # two browsers transfer real files, SHA-256 checked
+SIGNAL=ws://localhost:8787 npm test        # same, against `wrangler dev`
+```
+Scenarios: link transfer (empty, Unicode-named, 5 MB and 40 MB files), typed code with symbol confirmation, a second batch over the same connection, server reconnect while waiting, "Start over" on one side, old-client rejection, and the upgrade from QSend 1.x's service worker.
 
-# Login
-fly auth login
-
-# Create and deploy
-cd server
-fly launch --name qsend-signal --region iad --no-deploy
-# Edit fly.toml if needed, then:
-fly deploy
-
-# Check status
-fly status
-fly logs
+### Project layout
+```
+index.html, app.js, sw.js, manifest.json, version.json   the web app (served by GitHub Pages)
+assets/                  styles, icons, vendored QR code generator (MIT) and fonts (OFL)
+server/cloudflare_worker.js   signaling server for Cloudflare Workers (production)
+server/index.js               same protocol in Node.js — local development, tests, or self-hosting behind HTTPS
+server/wrangler.toml          worker configuration
+tests/                   end-to-end tests (Playwright) and static checks
 ```
 
-Your server URL will be: `wss://qsend-signal.fly.dev`
-
-### Signaling Server → Cloudflare Workers (alternative)
-
-```bash
-cd server
-npm install -g wrangler
-wrangler login
-
-# Create wrangler.toml:
-cat > wrangler.toml << 'EOF'
-name = "qsend-signal"
-main = "cloudflare-worker.js"
-compatibility_date = "2024-01-01"
-
-[[durable_objects.bindings]]
-name = "SESSIONS"
-class_name = "SessionStore"
-
-[[migrations]]
-tag = "v1"
-new_classes = ["SessionStore"]
-EOF
-
-wrangler publish
-```
-
-Your server URL will be: `wss://qsend-signal.YOUR-ACCOUNT.workers.dev`
-
----
-
-## Configuration Reference
-
-All configuration is in `app.js` at the top:
-
-```javascript
-const CONFIG = Object.freeze({
-  // WebSocket URL of your deployed signaling server
-  SIGNAL_URL: 'wss://qsend-signal.fly.dev',
-
-  // File chunking
-  CHUNK_SIZE:    256 * 1024,      // 256 KB (good balance of latency vs overhead)
-  MAX_BUFFER:    4 * 1024 * 1024, // Pause sending at 4 MB buffered
-
-  // WebRTC ICE servers (STUN only — truly P2P)
-  ICE_SERVERS: [
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' },
-    { urls: 'stun:stun.cloudflare.com:3478' },
-  ],
-});
-```
-
-### Adding TURN servers (optional)
-
-If you need to support symmetric NAT environments (corporate networks, etc.):
-
-```javascript
-ICE_SERVERS: [
-  { urls: 'stun:stun.l.google.com:19302' },
-  {
-    urls:       'turn:your-turn-server.com:3478',
-    username:   'your-username',
-    credential: 'your-password',
-  },
-],
-```
-
-> ⚠️ TURN servers relay your WebRTC traffic. The data is still E2E encrypted,
-> but it does route through the TURN server. Use a self-hosted TURN server
-> (e.g., [coturn](https://github.com/coturn/coturn)) for maximum privacy.
-
----
-
-## Browser Compatibility
-
-| Browser | Minimum Version | Notes |
-|---------|----------------|-------|
-| Chrome  | 74+            | Full support |
-| Firefox | 78+            | Full support |
-| Safari  | 15+            | Full support (WebRTC improved in 15) |
-| Edge    | 79+            | Full support (Chromium-based) |
-| Mobile Chrome | 74+   | Full support |
-| Mobile Safari | 15+   | Full support |
-
-**Requires:** WebRTC DataChannels, Web Crypto API (SubtleCrypto), ES2020+
-
----
-
-## Large File Support
-
-QSend streams files in 256 KB chunks using `File.slice()` — the **sender never loads the full file into RAM**. A 10 GB file uses approximately 512 KB of sender-side RAM at any time.
-
-**Receiver:** chunks are collected in an array of `Uint8Array` objects. For very large files, consider the memory implications:
-- A 1 GB file uses ~1 GB of receiver RAM before the download is triggered
-- For files > 2 GB, consider implementing `StreamSaver.js` or the `FileSystemAccessAPI` for direct disk writes
-
-Transfer speeds are limited by WebRTC DataChannel throughput, which is typically:
-- LAN: 100–500 MB/s
-- Internet (same region): 10–50 MB/s  
-- Internet (cross-region): 1–10 MB/s
-
----
-
-## Privacy Guarantees
-
-- ✅ Files **never** touch the signaling server
-- ✅ Encryption keys **never** leave the browser
-- ✅ No cookies, no localStorage, no sessionStorage
-- ✅ No analytics, no tracking pixels, no third-party requests (except Google Fonts CDN + QR library CDN)
-- ✅ Session codes are cryptographically random and expire after 5 minutes
-- ✅ Sessions are destroyed immediately after transfer completes
-- ✅ The signaling server has no database and stores nothing to disk
-
-**To eliminate ALL third-party requests** (for maximum privacy):
-1. Self-host or inline the Google Fonts (`Space Mono`, `Syne`)
-2. Download and self-host `qrcode.min.js`
-3. Update the CSP meta tag to remove external domains
-
----
-
-## Building & Auditing
-
-The entire frontend is **vanilla JavaScript with zero build steps**:
-
-```bash
-# Verify bundle size (should be well under 150 KB)
-wc -c index.html app.js sw.js
-du -sh index.html app.js sw.js
-
-# Security audit: scan for hardcoded secrets (there should be none)
-grep -rn "apikey\|password\|secret\|token" --include="*.js" --include="*.html" .
-
-# Dependency audit
-cd server && npm audit
-```
-
----
-
-## License
-
-MIT — use freely, deploy anywhere.
+See [CHANGELOG.md](CHANGELOG.md) for what changed in 2.0 and why.

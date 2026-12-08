@@ -1,920 +1,2425 @@
-/**
- * QSend — Secure Peer-to-Peer File Transfer  app.js
+/*!
+ * QSend v2 — private peer-to-peer file transfer in the browser.
  *
- * Cumulative fixes applied in this version:
- *  1.  CHUNK_SIZE = 16 KB  (256 KB + GCM overhead exceeds Chrome's 262,144-byte DC limit)
- *  2.  TURN servers added  (STUN alone can't traverse symmetric NAT on mobile carriers)
- *  3.  Null ICE filter     (candidate.candidate === "" sentinel was being relayed)
- *  4.  ECDH race condition fixed  (peer key buffered if it arrives before our keypair ready)
- *  5.  try/catch in ecdh-key handler  (silent failures now shown as errors)
- *  6.  File read upfront as single ArrayBuffer  (Safari iOS File.slice() detaches in loops)
- *  7.  dc.send(new Uint8Array())  (Safari/Edge silently drop raw ArrayBuffer sends)
- *  8.  xferDone set before a.click()  (session-expired can't overwrite success status)
- *  9.  session-expired guarded by xferDone  (no more "expired" message after success)
+ *   sender ──── WebRTC DataChannel (DTLS) + AES-256-GCM frames ────► receiver
+ *      └──────── signaling server: only SDP / ICE, never data ─────────┘
  *
- * ARCHITECTURE REWRITE — Perfect Negotiation + Out-of-Band DataChannel
- * ─────────────────────────────────────────────────────────────────────
- * ROOT CAUSE of "mobile can't send" bug:
- *   The old code used fixed offerer/answerer roles (whoever got 'peer-joined'
- *   was always the offerer). On WebKit/iOS, calling createDataChannel() then
- *   createOffer() in the same tick causes WebKit to fire onnegotiationneeded
- *   a second time WHILE the first offer is already in flight. This creates two
- *   simultaneous negotiation cycles that deadlock the connection, leaving both
- *   sides stuck forever.
+ * Sections
+ *   1 config   2 utilities   3 log   4 signaling   5 WebRTC link
+ *   6 secure channel   7 transfer   8 UI   9 controller   10 boot
  *
- * THE FIX — two changes working together:
- *
- *   A) Out-of-band DataChannel { negotiated: true, id: 0 }
- *      Both peers create the DC with the same id. No SDP renegotiation is
- *      needed for the DC — it just opens once ICE connects. This eliminates
- *      the onnegotiationneeded double-fire entirely.
- *
- *   B) Perfect Negotiation (MDN / W3C recommended pattern)
- *      Both peers get a PC immediately on connect. The 'sender' (whoever
- *      gets 'peer-joined') triggers negotiation via onnegotiationneeded.
- *      Polite/impolite roles handle any offer collision race-free.
- *      The code is symmetric — identical on both ends.
- *
- * This is the pattern used by FilePizza, ShareDrop, and every production
- * WebRTC app that works reliably across iOS/Android/desktop.
+ * When releasing a new version bump VERSION here, in version.json, in sw.js,
+ * and in the ?v= query strings in index.html.
  */
+(function () {
+  'use strict';
 
-'use strict';
+  // ════════════════════════════════════════════════════════════════
+  // 1. CONFIG
+  // ════════════════════════════════════════════════════════════════
 
-// ─── CONFIG ───────────────────────────────────────────────────────
+  const VERSION = '2.0.0';
+  const PROTO = 2; // wire protocol: both devices must speak the same one
 
-const CONFIG = Object.freeze({
-  // ← REPLACE THIS with your Railway/Render URL after deploying server/index.js
-  // e.g. 'wss://qsend-signal-production.up.railway.app'
-  // For local testing: set to 'ws://localhost:8080'
-  // ← Your Cloudflare Worker URL. Format: wss://<name>.<account>.workers.dev
-  // Find it in the Cloudflare dashboard after deploying, or run: wrangler deploy
-  // For local testing it auto-switches to ws://localhost:8080
-  SIGNAL_URL: (() => {
-    const local = location.hostname === 'localhost' || location.hostname === '127.0.0.1';
-    return local ? 'ws://localhost:8080' : 'wss://qsend-signal.qsend-test.workers.dev';
-  })(),
+  // Production signaling server (Cloudflare Worker in server/).
+  const PROD_SIGNAL_URL = 'wss://qsend-signal.qsend-test.workers.dev';
 
-  CHUNK_SIZE:    16 * 1024,
-  MAX_BUFFER:    1  * 1024 * 1024,
-  RESUME_BUFFER: 128 * 1024,
+  // Used when the server's /ice endpoint is unreachable.
+  const DEFAULT_ICE = [{ urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] }];
 
-  // TURN required for ~20% of real-world connections (symmetric NAT on mobile carriers).
-  // Replace openrelay with your own Metered/Twilio/Xirsys credentials for production.
-  ICE_SERVERS: [
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' },
-    {
-      urls:       'turn:openrelay.metered.ca:80',
-      username:   'openrelayproject',
-      credential: 'openrelayproject',
-    },
-    {
-      urls:       'turn:openrelay.metered.ca:443',
-      username:   'openrelayproject',
-      credential: 'openrelayproject',
-    },
-    {
-      urls:       'turn:openrelay.metered.ca:443?transport=tcp',
-      username:   'openrelayproject',
-      credential: 'openrelayproject',
-    },
-  ],
-});
+  const T = {
+    ICE_FETCH: 4000,          // ms to wait for /ice before using public STUN
+    SIGNAL_OPEN: 12000,       // ms to open the WebSocket
+    PING: 25000,              // keep-alive for mobile NATs
+    RESUME_TRIES: 7,          // reconnect attempts after the server connection drops
+    P2P_ATTEMPT: 20000,       // ms per connection attempt
+    P2P_ATTEMPTS: 3,          // attempts before giving up
+    ICE_GRACE: 6000,          // ms of "disconnected" before an ICE restart
+    HANDSHAKE: 20000,         // ms for the encryption handshake
+    WAIT_HINT: 20000,         // ms before the receiver gets a "still waiting" hint
+  };
 
-// ─── STREAMING SHA-256 ────────────────────────────────────────────
+  const X = {
+    READ: 1 << 20,            // read files in 1 MiB blocks
+    CHUNK_MIN: 16 << 10,      // 16 KiB frames: safe for every browser pair
+    CHUNK_MAX: 64 << 10,      // 64 KiB frames when SCTP allows bigger messages
+    WINDOW: 8 << 20,          // max bytes sent but not yet acknowledged
+    HIGH: 4 << 20,            // pause while the DataChannel buffer is above this
+    LOW: 1 << 20,             // …and resume below this
+    ACK: 1 << 20,             // receiver acknowledges every 1 MiB
+    SLAB: 16 << 20,           // receiver groups data into 16 MiB Blobs
+  };
 
-class StreamSHA256 {
-  constructor() {
-    this._K = new Uint32Array([
-      0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
-      0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
-      0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
-      0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
-      0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
-      0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
-      0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
-      0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
-    ]);
-    this.reset();
-  }
-  reset() {
-    this._h = new Uint32Array([0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19]);
-    this._buf = new Uint8Array(64); this._bufLen = 0; this._total = 0;
-    return this;
-  }
-  _rotr(x,n){ return (x>>>n)|(x<<(32-n)); }
-  _compress(blk) {
-    const W=new Uint32Array(64),dv=new DataView(blk.buffer,blk.byteOffset);
-    for(let i=0;i<16;i++) W[i]=dv.getUint32(i<<2);
-    for(let i=16;i<64;i++){
-      const s0=this._rotr(W[i-15],7)^this._rotr(W[i-15],18)^(W[i-15]>>>3);
-      const s1=this._rotr(W[i-2],17)^this._rotr(W[i-2],19)^(W[i-2]>>>10);
-      W[i]=(W[i-16]+s0+W[i-7]+s1)>>>0;
+  const LOCAL = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname) || /\.localhost$/.test(location.hostname);
+  const IOS = /iP(hone|od|ad)/.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const MOBILE = IOS || /Android|Mobi/i.test(navigator.userAgent);
+
+  // Local development: the Node server in server/ serves the page and the
+  // signaling socket on the same port. ?signal=ws://localhost:8787 points the
+  // page at `wrangler dev` instead. The override only works on localhost.
+  const SIGNAL_URL = (function () {
+    if (!LOCAL) return PROD_SIGNAL_URL;
+    const override = new URLSearchParams(location.search).get('signal');
+    return override || (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/';
+  })();
+
+  const ICE_URL = (function () {
+    try {
+      const u = new URL(SIGNAL_URL);
+      u.protocol = u.protocol === 'wss:' ? 'https:' : 'http:';
+      u.pathname = '/ice';
+      u.search = '';
+      return u.href;
+    } catch (e) {
+      return null;
     }
-    let [a,b,c,d,e,f,g,h]=this._h;
-    for(let i=0;i<64;i++){
-      const S1=this._rotr(e,6)^this._rotr(e,11)^this._rotr(e,25),ch=(e&f)^(~e&g);
-      const t1=(h+S1+ch+this._K[i]+W[i])>>>0;
-      const S0=this._rotr(a,2)^this._rotr(a,13)^this._rotr(a,22),mj=(a&b)^(a&c)^(b&c);
-      const t2=(S0+mj)>>>0;
-      h=g;g=f;f=e;e=(d+t1)>>>0;d=c;c=b;b=a;a=(t1+t2)>>>0;
-    }
-    for(let i=0;i<8;i++) this._h[i]=(this._h[i]+[a,b,c,d,e,f,g,h][i])>>>0;
+  })();
+
+  const SAS_SYMBOLS = [
+    '🐶', '🐱', '🦊', '🐻', '🐼', '🐨', '🐯', '🦁', '🐮', '🐷', '🐸', '🐵', '🐔', '🐧', '🦉', '🐴',
+    '🦄', '🐝', '🦋', '🐌', '🐞', '🐢', '🐍', '🐙', '🦀', '🐬', '🐳', '🦈', '🐊', '🦒', '🐘', '🦔',
+    '🌵', '🌲', '🌻', '🌹', '🍀', '🍁', '🍄', '🌙', '⭐', '🔥', '🌈', '⛄', '🍎', '🍋', '🍉', '🍇',
+    '🍓', '🍒', '🍍', '🥕', '🌽', '🍕', '🍩', '🍪', '🎂', '☕', '🎈', '🎁', '🎸', '🚀', '⚓', '🔑',
+  ];
+
+  // ════════════════════════════════════════════════════════════════
+  // 2. UTILITIES
+  // ════════════════════════════════════════════════════════════════
+
+  const te = new TextEncoder();
+  const td = new TextDecoder();
+  const subtle = window.crypto && window.crypto.subtle;
+
+  function randBytes(n) {
+    return crypto.getRandomValues(new Uint8Array(n));
   }
-  update(data) {
-    const bytes=data instanceof Uint8Array?data:new Uint8Array(data);
-    this._total+=bytes.length; let off=0;
-    if(this._bufLen>0&&this._bufLen+bytes.length>=64){
-      const need=64-this._bufLen;
-      this._buf.set(bytes.subarray(0,need),this._bufLen);
-      this._compress(this._buf); this._bufLen=0; off=need;
-    }
-    while(off+64<=bytes.length){ this._compress(bytes.subarray(off,off+64)); off+=64; }
-    if(off<bytes.length){ this._buf.set(bytes.subarray(off),this._bufLen); this._bufLen+=bytes.length-off; }
-    return this;
+
+  function b64u(bytes) {
+    const b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    let s = '';
+    for (let i = 0; i < b.length; i++) s += String.fromCharCode(b[i]);
+    return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   }
-  digest() {
-    const len=this._bufLen,total=this._total,pad=len<56?64:128;
-    const blk=new Uint8Array(pad); blk.set(this._buf.subarray(0,len)); blk[len]=0x80;
-    const dv=new DataView(blk.buffer),bits=total*8;
-    dv.setUint32(pad-8,Math.floor(bits/0x100000000)>>>0); dv.setUint32(pad-4,bits>>>0);
-    for(let i=0;i<pad;i+=64) this._compress(blk.subarray(i,i+64));
-    const out=new Uint8Array(32),odv=new DataView(out.buffer);
-    for(let i=0;i<8;i++) odv.setUint32(i<<2,this._h[i]);
+
+  function unb64u(str) {
+    if (typeof str !== 'string' || !/^[A-Za-z0-9_-]*$/.test(str)) throw new QError('protocol', 'Malformed data');
+    let s = str.replace(/-/g, '+').replace(/_/g, '/');
+    while (s.length % 4) s += '=';
+    const bin = atob(s);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
     return out;
   }
-  hex(){ return Array.from(this.digest()).map(b=>b.toString(16).padStart(2,'0')).join(''); }
-}
 
-// ─── CRYPTO ───────────────────────────────────────────────────────
+  function randId() {
+    return b64u(randBytes(9));
+  }
 
-const Crypto = {
-  async generateKeyPair() {
-    return crypto.subtle.generateKey({ name:'ECDH', namedCurve:'P-256' }, false, ['deriveKey']);
-  },
-  async exportPublicKey(kp) {
-    const raw = await crypto.subtle.exportKey('raw', kp.publicKey);
-    return btoa(String.fromCharCode(...new Uint8Array(raw)));
-  },
-  async importPublicKey(b64) {
-    const raw = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
-    return crypto.subtle.importKey('raw', raw.buffer, { name:'ECDH', namedCurve:'P-256' }, false, []);
-  },
-  async deriveSharedKey(kp, peerPub) {
-    return crypto.subtle.deriveKey(
-      { name:'ECDH', public:peerPub }, kp.privateKey,
-      { name:'AES-GCM', length:256 }, false, ['encrypt','decrypt']
-    );
-  },
-  async encryptChunk(key, idx, plain) {
-    const iv  = crypto.getRandomValues(new Uint8Array(12));
-    const aad = new Uint8Array(4);
-    new DataView(aad.buffer).setUint32(0, idx);
-    const ct  = await crypto.subtle.encrypt({ name:'AES-GCM', iv, additionalData:aad }, key, plain);
-    const out = new Uint8Array(4 + 12 + ct.byteLength);
-    out.set(aad,0); out.set(iv,4); out.set(new Uint8Array(ct),16);
-    return out.buffer;
-  },
-  async decryptChunk(key, buf) {
-    const b = new Uint8Array(buf);
-    if (b.length < 17) throw new Error('Chunk too short');
-    const aad=b.subarray(0,4), iv=b.subarray(4,16), ct=b.subarray(16);
-    const idx = new DataView(aad.buffer, aad.byteOffset, 4).getUint32(0);
-    const plain = await crypto.subtle.decrypt({ name:'AES-GCM', iv, additionalData:aad }, key, ct);
-    return { index:idx, data:new Uint8Array(plain) };
-  },
-};
+  function concatBytes() {
+    let len = 0;
+    for (let i = 0; i < arguments.length; i++) len += arguments[i].length;
+    const out = new Uint8Array(len);
+    let off = 0;
+    for (let i = 0; i < arguments.length; i++) {
+      out.set(arguments[i], off);
+      off += arguments[i].length;
+    }
+    return out;
+  }
 
-// ─── STATE ────────────────────────────────────────────────────────
+  function equalBytes(a, b) {
+    if (a.length !== b.length) return false;
+    let diff = 0;
+    for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+    return diff === 0;
+  }
 
-const state = {
-  mode:null, ws:null, pc:null, dc:null,
-  polite:false,               // perfect negotiation role (true = yield on collision)
-  makingOffer:false,          // perfect negotiation guard
-  ignoreOffer:false,          // perfect negotiation guard
-  keyPair:null,
-  pendingPeerKey:null,        // peer ecdh-key that arrived before our keypair was ready
-  sharedKey:null, sessionCode:null,
-  file:null, fileHasher:null, totalChunks:0, sentChunks:0, paused:false,
-  fileMeta:null, chunks:[], rcvdChunks:0,
-  startTime:null, bytesDone:0, lastSpeedTs:null, lastSpeedBytes:0, currentSpeed:0,
-  keyReady:false, xferDone:false,
+  function counterIv(n) {
+    const iv = new Uint8Array(12);
+    const dv = new DataView(iv.buffer);
+    dv.setUint32(4, Math.floor(n / 4294967296));
+    dv.setUint32(8, n >>> 0);
+    return iv;
+  }
 
-  reset() {
-    try{this.ws?.close();}catch{}
-    try{this.dc?.close();}catch{}
-    try{this.pc?.close();}catch{}
-    Object.assign(this,{
-      mode:null,ws:null,pc:null,dc:null,
-      polite:false,makingOffer:false,ignoreOffer:false,
-      keyPair:null,pendingPeerKey:null,sharedKey:null,sessionCode:null,
-      file:null,fileHasher:null,totalChunks:0,sentChunks:0,paused:false,
-      fileMeta:null,chunks:[],rcvdChunks:0,
-      startTime:null,bytesDone:0,lastSpeedTs:null,lastSpeedBytes:0,currentSpeed:0,
-      keyReady:false,xferDone:false,
+  function fmtBytes(n) {
+    if (!isFinite(n)) return '—';
+    if (n < 1024) return n + ' B';
+    const units = ['KB', 'MB', 'GB', 'TB'];
+    let v = n / 1024;
+    let u = 0;
+    while (v >= 1024 && u < units.length - 1) { v /= 1024; u++; }
+    return (v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2)) + ' ' + units[u];
+  }
+
+  function fmtDuration(sec) {
+    if (!isFinite(sec) || sec < 0) return '';
+    if (sec < 60) return Math.ceil(sec) + ' s';
+    const m = Math.floor(sec / 60);
+    if (m < 60) return m + ' min ' + Math.round(sec % 60) + ' s';
+    return Math.floor(m / 60) + ' h ' + (m % 60) + ' min';
+  }
+
+  function deferred() {
+    let resolve, reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+  }
+
+  async function readBlob(blob) {
+    if (blob.arrayBuffer) return new Uint8Array(await blob.arrayBuffer());
+    return new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(new Uint8Array(r.result));
+      r.onerror = () => reject(r.error || new Error('read failed'));
+      r.readAsArrayBuffer(blob);
     });
-  },
-};
+  }
 
-// ─── UTILS ────────────────────────────────────────────────────────
+  function safeName(name) {
+    const clean = String(name || '').replace(/[\\/:*?"<>|\u0000-\u001f\u007f]/g, '_').replace(/^\.+/, '_').trim();
+    return (clean || 'file').slice(0, 200);
+  }
 
-const sleep = ms => new Promise(r => setTimeout(r, ms));
+  function fileIcon(name, type) {
+    const ext = String(name).split('.').pop().toLowerCase();
+    if (/^image\//.test(type) || /^(jpe?g|png|gif|webp|heic|heif|svg|bmp|avif)$/.test(ext)) return '🖼';
+    if (/^video\//.test(type) || /^(mp4|mov|mkv|avi|webm|m4v)$/.test(ext)) return '🎬';
+    if (/^audio\//.test(type) || /^(mp3|wav|flac|ogg|m4a|aac)$/.test(ext)) return '🎵';
+    if (/^(zip|rar|7z|gz|tar|bz2|xz)$/.test(ext)) return '🗜';
+    if (ext === 'pdf') return '📕';
+    if (/^(xls|xlsx|csv|numbers|ods)$/.test(ext)) return '📊';
+    if (/^(doc|docx|txt|md|rtf|pages|odt)$/.test(ext)) return '📝';
+    if (/^(exe|msi|dmg|pkg|deb|apk|appimage)$/.test(ext)) return '⚙️';
+    return '📄';
+  }
 
-function fmt(b) {
-  if(b<1024) return `${b} B`;
-  if(b<1024**2) return `${(b/1024).toFixed(1)} KB`;
-  if(b<1024**3) return `${(b/1024**2).toFixed(1)} MB`;
-  return `${(b/1024**3).toFixed(2)} GB`;
-}
-function fmtSpeed(bps){ return `${fmt(bps)}/s`; }
-function esc(s){
-  return String(s).replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
-}
-
-// ─── WEBRTC — PERFECT NEGOTIATION ────────────────────────────────
-//
-// Both peers run identical code. The 'polite' peer yields if there's
-// a simultaneous offer collision; the 'impolite' peer wins.
-// Roles are assigned by the server: the receiver (who joins) is polite,
-// the sender (who created the session) is impolite.
-// This matches the convention: the initiating side is impolite.
-
-function createPeerConnection() {
-  const pc = new RTCPeerConnection({ iceServers: CONFIG.ICE_SERVERS });
-
-  // Out-of-band DataChannel — BOTH sides create it with the same id.
-  // This bypasses in-band SDP negotiation for the DC entirely, which is
-  // the root cause of WebKit/iOS sender failures (double onnegotiationneeded).
-  const dc = pc.createDataChannel('qsend', { negotiated:true, id:0, ordered:true });
-  state.dc = dc;
-  setupDataChannel(dc);
-
-  // onnegotiationneeded: backup handler for renegotiation cases.
-  // The initial offer is sent explicitly in the 'peer-joined' handler to
-  // work around Safari iOS not firing this event for negotiated DataChannels.
-  // makingOffer guard prevents double-offer if this DOES fire on Chrome/Firefox.
-  pc.onnegotiationneeded = async () => {
-    if (state.makingOffer) {
-      console.log('[PC] onnegotiationneeded skipped — offer already in progress');
-      return;
+  class QError extends Error {
+    constructor(code, message, detail) {
+      super(message || QError.text(code));
+      this.code = code;
+      this.detail = detail;
     }
-    try {
-      state.makingOffer = true;
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-      state.ws?.send(JSON.stringify({ type:'description', sdp:pc.localDescription }));
-      console.log('[PC] onnegotiationneeded — offer sent');
-    } catch(e) {
-      console.error('[PC] onnegotiationneeded error:', e);
-    } finally {
-      state.makingOffer = false;
-    }
-  };
 
-  pc.onicecandidate = ({ candidate }) => {
-    // Filter empty sentinel candidates
-    if (candidate && candidate.candidate !== '' && state.ws?.readyState === WebSocket.OPEN) {
-      console.log('[ICE] Sending:', candidate.type, candidate.protocol);
-      state.ws.send(JSON.stringify({ type:'ice', candidate }));
-    }
-  };
-
-  pc.oniceconnectionstatechange = () => {
-    console.log('[ICE] State:', pc.iceConnectionState);
-    UI.setConnDot(pc.iceConnectionState);
-    if (pc.iceConnectionState === 'failed') {
-      UI.status('ICE failed — could not connect. Try again on a different network.', 'error');
-      UI.setConnType('Failed');
-    }
-  };
-
-  pc.onconnectionstatechange = () => {
-    console.log('[PC] Connection:', pc.connectionState);
-    if (pc.connectionState === 'connected') detectConnType(pc);
-  };
-
-  pc.onsignalingstatechange = () => console.log('[PC] Signaling:', pc.signalingState);
-
-  return pc;
-}
-
-async function detectConnType(pc) {
-  try {
-    const stats = await pc.getStats();
-    for (const r of stats.values()) {
-      if (r.type === 'candidate-pair' && r.state === 'succeeded') {
-        const local = stats.get(r.localCandidateId);
-        UI.setConnType(local?.candidateType === 'relay' ? 'TURN Relay' : '⚡ P2P Direct');
-        return;
+    static text(code) {
+      switch (code) {
+        case 'auth': return 'Security check failed — the connection may have been tampered with. Nothing was transferred. Start a new session.';
+        case 'legacy': return 'The other device is running an old, cached copy of QSend. Reload QSend on that device (on a phone: close the tab and open it again), then start a new session.';
+        case 'version': return 'The two devices are running different versions of QSend. Reload the page on both devices and start again.';
+        case 'handshake-timeout': return 'The devices connected but could not finish the encryption handshake. Please start again.';
+        case 'protocol': return 'The other device sent something unexpected, so the session was stopped. Please start again.';
+        case 'closed': return 'The connection to the other device was lost before the transfer finished.';
+        case 'expired': return 'This session has expired. Start a new one.';
+        case 'p2p-failed': return 'The two devices could not reach each other directly. Some networks block peer-to-peer connections (mobile data, guest or office Wi-Fi, VPNs). Try putting both devices on the same Wi-Fi network and turning off any VPN, then start again.';
+        case 'p2p-relay-failed': return 'The devices could not connect, even through the relay server. Check that both are online and that WebRTC is not blocked (VPN, firewall, strict privacy settings), then start again.';
+        case 'peer-abort': return 'The other device stopped the session.';
+        case 'cancelled': return 'The transfer was cancelled.';
+        default: return 'Something went wrong. Please start again.';
       }
     }
-  } catch {}
-}
+  }
 
-// ─── DATA CHANNEL ─────────────────────────────────────────────────
+  // ════════════════════════════════════════════════════════════════
+  // 3. LOG — visible in the "Connection log" panel (no DevTools needed)
+  // ════════════════════════════════════════════════════════════════
 
-function setupDataChannel(dc) {
-  console.log('[DC] Setup, readyState:', dc.readyState);
-  dc.binaryType = 'arraybuffer';
-  dc.bufferedAmountLowThreshold = CONFIG.RESUME_BUFFER;
-
-  dc.onopen = async () => {
-    console.log('[DC] Open — ECDH key exchange');
-    UI.status('Channel open — performing key exchange…', 'info');
-    UI.setEncStatus('Exchanging keys…');
-
-    // Generate our keypair. Both sides do this simultaneously.
-    // pendingPeerKey handles the race where the peer's key arrives
-    // before our generateKeyPair() completes (common on iOS vs desktop).
-    state.keyPair = await Crypto.generateKeyPair();
-    const pub = await Crypto.exportPublicKey(state.keyPair);
-    dc.send(JSON.stringify({ type:'ecdh-key', pub }));
-
-    // If peer's key arrived early while we were generating, process it now.
-    if (state.pendingPeerKey) {
-      console.log('[CRYPTO] Processing buffered peer key');
-      const saved = state.pendingPeerKey;
-      state.pendingPeerKey = null;
-      await onControlMsg({ type:'ecdh-key', pub:saved });
-    }
-  };
-
-  dc.onclose = () => {
-    console.log('[DC] Closed');
-    if (!state.xferDone) UI.status('Channel closed.', 'info');
-  };
-
-  dc.onerror = (e) => {
-    console.error('[DC] Error:', e);
-    if (!state.xferDone) UI.status(`Channel error: ${e.message||'unknown'}`, 'error');
-  };
-
-  dc.onmessage = async ({ data }) => {
-    if (typeof data === 'string') {
-      let msg;
-      try { msg = JSON.parse(data); } catch(e) { console.error('[DC] Bad JSON:', e); return; }
-      console.log('[DC] Msg:', msg.type);
-      await onControlMsg(msg);
-    } else {
-      await onChunk(data);
-    }
-  };
-}
-
-// ─── CONTROL MESSAGES ─────────────────────────────────────────────
-
-async function onControlMsg(msg) {
-  switch (msg.type) {
-
-    case 'ecdh-key': {
-      // Buffer if our keypair isn't ready yet (generateKeyPair still awaiting)
-      if (!state.keyPair) {
-        console.log('[CRYPTO] Peer key arrived early — buffering');
-        state.pendingPeerKey = msg.pub;
-        return;
+  const Log = {
+    lines: [],
+    sink: null,
+    write(level, tag, msg, extra) {
+      const ts = new Date().toISOString().slice(11, 23);
+      let line = ts + ' ' + (level === 'error' ? '✖' : level === 'warn' ? '!' : '·') + ' [' + tag + '] ' + msg;
+      if (extra !== undefined && extra !== null && extra !== '') {
+        try { line += ' ' + (typeof extra === 'string' ? extra : JSON.stringify(extra)); } catch (e) { /* ignore */ }
       }
-      console.log('[CRYPTO] Deriving shared key…');
-      try {
-        const peerPub   = await Crypto.importPublicKey(msg.pub);
-        state.sharedKey = await Crypto.deriveSharedKey(state.keyPair, peerPub);
-        state.keyReady  = true;
-        console.log('[CRYPTO] AES-256-GCM key ready ✓');
-        UI.setLockState(true);
-        UI.status('🔒 End-to-end encryption active.', 'success');
-        if (state.mode === 'send' && state.file) await startTransfer();
-      } catch(e) {
-        console.error('[CRYPTO] Key exchange failed:', e);
-        UI.status(`Key exchange failed: ${e.message}`, 'error');
-      }
-      break;
-    }
+      this.lines.push(line);
+      if (this.lines.length > 800) this.lines.shift();
+      const fn = level === 'error' ? console.error : level === 'warn' ? console.warn : console.log;
+      fn.call(console, '[QSend] ' + line);
+      if (this.sink) this.sink(line);
+    },
+    info(tag, msg, extra) { this.write('info', tag, msg, extra); },
+    warn(tag, msg, extra) { this.write('warn', tag, msg, extra); },
+    error(tag, msg, extra) { this.write('error', tag, msg, extra); },
+  };
 
-    case 'file-meta': {
-      state.fileMeta    = msg;
-      state.totalChunks = msg.totalChunks;
-      state.chunks      = new Array(msg.totalChunks).fill(null);
-      state.rcvdChunks  = 0;
-      state.startTime   = Date.now();
-      state.bytesDone   = 0;
-      UI.showReceiveMeta(msg);
-      UI.status(`Receiving: ${esc(msg.name)} (${fmt(msg.size)})`, 'info');
-      break;
-    }
+  // ════════════════════════════════════════════════════════════════
+  // 4. SIGNALING — WebSocket to the server, with automatic resume
+  // ════════════════════════════════════════════════════════════════
 
-    case 'transfer-complete':
-      await finalizeReceive(msg.sha256);
-      break;
+  let iceConfigPromise = null;
 
-    case 'verified':
-      state.xferDone = true;
-      if (msg.ok) { UI.status('✓ Verified — transfer complete!', 'success'); UI.showSendComplete(); }
-      else        { UI.status('⚠ Remote integrity check failed!', 'error'); }
-      state.ws?.send(JSON.stringify({ type:'done' }));
-      break;
-
-    case 'pause':  state.paused=true;  UI.status('Transfer paused.',  'info'); break;
-    case 'resume': state.paused=false; UI.status('Transfer resumed.', 'info'); break;
-  }
-}
-
-// ─── SEND ─────────────────────────────────────────────────────────
-
-async function startTransfer() {
-  if (!state.sharedKey || !state.file) return;
-  const file        = state.file;
-  const totalChunks = Math.ceil(file.size / CONFIG.CHUNK_SIZE);
-
-  state.totalChunks = totalChunks; state.sentChunks = 0;
-  state.startTime   = Date.now(); state.bytesDone = 0;
-  state.fileHasher  = new StreamSHA256();
-
-  state.dc.send(JSON.stringify({
-    type:'file-meta', name:file.name, size:file.size,
-    mimeType:file.type||'application/octet-stream',
-    totalChunks, lastModified:file.lastModified,
-  }));
-
-  UI.status(`Sending ${esc(file.name)}…`, 'info');
-  UI.setSendProgressVisible(true);
-
-  // Read entire file into memory once before the loop.
-  // Safari iOS can detach or throw on File.slice() after many async yields.
-  let fileBuf;
-  try {
-    fileBuf = new Uint8Array(await file.arrayBuffer());
-  } catch(e) {
-    UI.status(`Could not read file: ${e.message}`, 'error');
-    return;
-  }
-
-  for (let i = 0; i < totalChunks; i++) {
-    while (state.dc.bufferedAmount > CONFIG.MAX_BUFFER || state.paused) {
-      await sleep(30);
-      if (state.dc.readyState !== 'open') { UI.status('Transfer aborted.', 'error'); return; }
-    }
-
-    const start = i * CONFIG.CHUNK_SIZE;
-    const plain = fileBuf.subarray(start, Math.min(start + CONFIG.CHUNK_SIZE, file.size));
-    state.fileHasher.update(plain);
-
-    const encrypted = await Crypto.encryptChunk(state.sharedKey, i, plain);
-
-    try {
-      // Send as Uint8Array — Safari/Edge silently drop raw ArrayBuffer sends
-      state.dc.send(new Uint8Array(encrypted));
-    } catch(e) {
-      console.error('[SEND] dc.send failed chunk', i, e);
-      UI.status(`Send error on chunk ${i}: ${e.message}`, 'error');
-      return;
-    }
-
-    state.sentChunks++;
-    state.bytesDone += plain.length;
-    updateSpeed(plain.length);
-    UI.setSendProgress(state.sentChunks / totalChunks, state.currentSpeed);
-  }
-
-  while (state.dc.bufferedAmount > 0) await sleep(50);
-  state.dc.send(JSON.stringify({ type:'transfer-complete', sha256:state.fileHasher.hex() }));
-  UI.status('All chunks sent — awaiting verification…', 'info');
-}
-
-// ─── RECEIVE ──────────────────────────────────────────────────────
-
-async function onChunk(buf) {
-  if (!state.sharedKey) return;
-  let index, data;
-  try { ({index,data} = await Crypto.decryptChunk(state.sharedKey, buf)); }
-  catch(e) { UI.status('⚠ Decryption failed — possible tampering!', 'error'); console.error(e); return; }
-  state.chunks[index] = data;
-  state.rcvdChunks++;
-  state.bytesDone += data.length;
-  updateSpeed(data.length);
-  UI.setRecvProgress(state.rcvdChunks / state.totalChunks, state.currentSpeed);
-}
-
-async function finalizeReceive(expected) {
-  UI.status('Verifying integrity…', 'info');
-  const miss = state.chunks.findIndex(c => c === null);
-  if (miss !== -1) {
-    state.dc.send(JSON.stringify({ type:'verified', ok:false }));
-    UI.status(`⚠ Missing chunk ${miss}!`, 'error'); return;
-  }
-  const h = new StreamSHA256();
-  for (const c of state.chunks) h.update(c);
-  const actual = h.hex();
-  if (actual !== expected) {
-    state.dc.send(JSON.stringify({ type:'verified', ok:false }));
-    UI.status('⚠ Integrity FAILED!', 'error'); return;
-  }
-  const blob = new Blob(state.chunks, { type:state.fileMeta.mimeType });
-  const url  = URL.createObjectURL(blob);
-  const a    = Object.assign(document.createElement('a'), { href:url, download:state.fileMeta.name });
-
-  // Mark done and send verified BEFORE triggering download.
-  // Any session-expired / DC-close events during the save dialog won't
-  // overwrite the success status (guarded by xferDone below).
-  state.chunks=[]; state.xferDone=true;
-  state.dc.send(JSON.stringify({ type:'verified', ok:true }));
-  UI.status('✓ File saved — SHA-256 verified.', 'success');
-  UI.showReceiveComplete(actual);
-
-  document.body.appendChild(a); a.click(); document.body.removeChild(a);
-  setTimeout(() => URL.revokeObjectURL(url), 60_000);
-}
-
-// ─── SDP SANITIZER ────────────────────────────────────────────────
-// Safari iOS < 15.1 throws a hard error on setRemoteDescription() when the
-// SDP contains "a=extmap-allow-mixed". Chrome/Brave always include this line.
-// This is the primary reason Safari iOS fails in BOTH roles:
-//   As receiver: Brave's offer has the line → Safari throws → answer never sent
-//   As sender:   Brave's answer has the line → Safari throws → ICE never starts
-// Chrome iOS (WKWebView) handles it correctly — why Chrome iOS works but Safari doesn't.
-// Fix: strip the line from every remote SDP before calling setRemoteDescription.
-function sanitizeSDP(sdp) {
-  return sdp.split('\r\n').filter(l => l !== 'a=extmap-allow-mixed').join('\r\n');
-}
-
-// ─── SIGNALING — PERFECT NEGOTIATION ─────────────────────────────
-
-function connectSignaling(joinCode) {
-  return new Promise((resolve, reject) => {
-    let ws;
-    try { ws = new WebSocket(CONFIG.SIGNAL_URL); }
-    catch(e) { reject(new Error(`WebSocket failed: ${e.message}`)); return; }
-
-    state.ws = ws;
-    const timeout = setTimeout(() => { ws.close(); reject(new Error('Signaling timed out')); }, 10_000);
-
-    ws.onopen = () => {
-      clearTimeout(timeout);
-      console.log('[WS] Connected');
-      if (state.mode === 'send') {
-        ws.send(JSON.stringify({ type:'create' }));
-      } else {
-        ws.send(JSON.stringify({ type:'join', code:joinCode }));
-      }
-    };
-
-    ws.onmessage = async ({ data }) => {
-      let msg;
-      try { msg = JSON.parse(data); } catch { return; }
-      console.log('[WS] ←', msg.type, msg.code||msg.message||'');
-
-      switch (msg.type) {
-
-        case 'created':
-          state.sessionCode = msg.code;
-          // Sender is IMPOLITE — it initiates and doesn't yield on collision
-          state.polite = false;
-          UI.showCode(msg.code);
-          UI.status('Waiting for receiver — share the code or QR…', 'info');
-          resolve();
-          break;
-
-        case 'joined':
-          // Receiver is POLITE — create PC eagerly so it's ready when the
-          // offer arrives. Creating it lazily inside 'description' can cause
-          // onnegotiationneeded to race with the incoming offer.
-          state.polite = true;
-          state.pc = createPeerConnection();
-          UI.status('Joined session — establishing P2P connection…', 'info');
-          resolve();
-          break;
-
-        // peer-joined: receiver connected — create PC and explicitly send offer.
-        // We do NOT rely on onnegotiationneeded here because Safari iOS has a
-        // confirmed bug: when a DataChannel is created with {negotiated:true},
-        // Safari never fires onnegotiationneeded (it treats "negotiated" as
-        // "no negotiation needed at all"). Chrome iOS (WKWebView) does not have
-        // this bug, which is why Chrome iOS works and Safari iOS doesn't.
-        case 'peer-joined':
-          UI.status('Peer connected — setting up encrypted channel…', 'info');
-          state.pc = createPeerConnection();
-          // Set makingOffer=true immediately so onnegotiationneeded (if it
-          // does fire on non-Safari browsers) doesn't race with us.
-          state.makingOffer = true;
-          try {
-            const offer = await state.pc.createOffer();
-            await state.pc.setLocalDescription(offer);
-            ws.send(JSON.stringify({ type:'description', sdp:state.pc.localDescription }));
-            console.log('[SEND] Offer sent explicitly (Safari onnegotiationneeded bypass)');
-          } catch(e) {
-            console.error('[SEND] createOffer failed:', e);
-            UI.status('Offer failed: ' + (e.message||e), 'error');
-          } finally {
-            state.makingOffer = false;
-          }
-          break;
-
-        // peer-present: sent to the RECEIVER when they join a session that
-        // already has a sender. Receiver creates their PC which triggers
-        // onnegotiationneeded on the sender's side via the server's peer-joined.
-        // Receiver just needs to create their PC to be ready for the offer.
-        case 'peer-present':
-          UI.status('Connected to sender — establishing P2P connection…', 'info');
-          state.pc = createPeerConnection();
-          break;
-
-        // Perfect Negotiation: unified handler for offer AND answer
-        case 'description': {
-          if (!state.pc) {
-            // Late arrival before our PC was ready — create it now
-            state.pc = createPeerConnection();
-          }
-          const pc = state.pc;
-          const description = msg.sdp;
-          const offerCollision = description.type === 'offer' &&
-            (state.makingOffer || pc.signalingState !== 'stable');
-
-          state.ignoreOffer = !state.polite && offerCollision;
-          if (state.ignoreOffer) {
-            console.log('[SDP] Impolite — ignoring colliding offer');
-            break;
-          }
-
-          try {
-            // Sanitize first — strip a=extmap-allow-mixed for Safari iOS compat
-            await pc.setRemoteDescription(
-              new RTCSessionDescription({ type: description.type, sdp: sanitizeSDP(description.sdp) })
-            );
-            if (description.type === 'offer') {
-              // Explicit createAnswer() for Safari compatibility (same reason as createOffer above)
-              const answer = await pc.createAnswer();
-              await pc.setLocalDescription(answer);
-              ws.send(JSON.stringify({ type:'description', sdp:pc.localDescription }));
+  function getIceConfig() {
+    if (iceConfigPromise && Date.now() - iceConfigPromise.at < 3 * 3600 * 1000) return iceConfigPromise;
+    const p = (async function () {
+      if (ICE_URL) {
+        const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+        const timer = setTimeout(() => ctrl && ctrl.abort(), T.ICE_FETCH);
+        try {
+          const res = await fetch(ICE_URL, { cache: 'no-store', credentials: 'omit', signal: ctrl ? ctrl.signal : undefined });
+          const type = res.headers.get('content-type') || '';
+          if (res.ok && type.indexOf('json') !== -1) {
+            const data = await res.json();
+            if (data && Array.isArray(data.iceServers) && data.iceServers.length) {
+              Log.info('ice', 'network config loaded — TURN relay ' + (data.relay ? 'available' : 'not configured'));
+              return { iceServers: data.iceServers, relay: !!data.relay };
             }
-          } catch(e) {
-            console.error('[SDP] setRemoteDescription failed:', e);
-            UI.status(`SDP error: ${e.message}`, 'error');
           }
-          break;
+          Log.info('ice', 'server has no ICE config, using public STUN');
+        } catch (e) {
+          Log.info('ice', 'ICE config unavailable, using public STUN');
+        } finally {
+          clearTimeout(timer);
         }
+      }
+      return { iceServers: DEFAULT_ICE, relay: false };
+    })();
+    p.at = Date.now();
+    iceConfigPromise = p;
+    return p;
+  }
 
-        case 'ice':
-          if (msg.candidate && state.pc) {
+  class Signal {
+    constructor(url) {
+      this.url = url;
+      this.ws = null;
+      this.role = null;
+      this.code = null;
+      this.token = null;
+      this.ready = false;
+      this.closed = false;
+      this.fatal = false;
+      this.queue = [];
+      this.retries = 0;
+      this.retryTimer = null;
+      this.pingTimer = null;
+      this.waiter = null;
+      this.handlers = {};
+    }
+
+    on(type, fn) {
+      this.handlers[type] = fn;
+      return this;
+    }
+
+    emit(type, data) {
+      const fn = this.handlers[type];
+      if (!fn) return;
+      try { fn(data); } catch (e) { Log.error('signal', 'handler "' + type + '" failed', e && e.message); }
+    }
+
+    /** role: 'send' | 'recv'. Resolves with the server's created/joined message. */
+    start(role, code) {
+      this.role = role;
+      this.code = code || null;
+      return new Promise((resolve, reject) => {
+        this.waiter = { resolve, reject };
+        this.open(false);
+      });
+    }
+
+    open(resuming) {
+      const u = new URL(this.url);
+      u.searchParams.set('v', String(PROTO));
+      u.searchParams.set('role', this.role);
+      if (this.code) u.searchParams.set('code', this.code);
+      if (resuming && this.token) u.searchParams.set('token', this.token);
+      let ws;
+      try {
+        ws = new WebSocket(u.toString());
+      } catch (e) {
+        this.failWaiter(new QError('server', 'Could not connect to the QSend server.'));
+        return;
+      }
+      this.ws = ws;
+      const openTimer = setTimeout(() => {
+        if (ws.readyState !== WebSocket.OPEN) {
+          Log.warn('signal', 'server did not answer in time');
+          try { ws.close(); } catch (e) { /* ignore */ }
+        }
+      }, T.SIGNAL_OPEN);
+      ws.onopen = () => {
+        clearTimeout(openTimer);
+        Log.info('signal', resuming ? 'reconnected to server, resuming session' : 'connected to server');
+        if (!resuming) {
+          if (this.role === 'send') this.raw({ type: 'create', v: PROTO, app: VERSION });
+          else this.raw({ type: 'join', code: this.code, v: PROTO, app: VERSION });
+        }
+        this.startPing();
+      };
+      ws.onmessage = (e) => this.onMessage(e.data);
+      ws.onerror = () => Log.warn('signal', 'socket error');
+      ws.onclose = (e) => {
+        clearTimeout(openTimer);
+        this.onClose(ws, e);
+      };
+    }
+
+    onMessage(data) {
+      if (data === 'pong') return;
+      let msg;
+      try { msg = JSON.parse(data); } catch (e) { return; }
+      if (!msg || typeof msg.type !== 'string') return;
+      switch (msg.type) {
+        case 'created':
+          if (this.ready && this.code === msg.code) return;
+          this.code = msg.code;
+          this.token = msg.token || null;
+          this.markReady();
+          Log.info('signal', 'session ' + msg.code + ' created' + (this.token ? '' : ' (server without reconnect support)'));
+          this.settleWaiter(msg);
+          return;
+        case 'joined':
+          this.token = msg.token || this.token;
+          this.markReady();
+          Log.info('signal', 'joined session ' + this.code);
+          this.settleWaiter(msg);
+          return;
+        case 'resumed':
+          this.markReady();
+          Log.info('signal', 'session resumed' + (msg.peer ? ' (other device online)' : ''));
+          this.emit('resumed', msg);
+          return;
+        case 'error':
+          Log.warn('signal', 'server: ' + msg.message);
+          if (msg.code && ['not-found', 'bad-token', 'busy', 'outdated', 'origin', 'bad-code', 'bad-request'].indexOf(msg.code) !== -1) this.fatal = true;
+          if (this.waiter) {
+            this.failWaiter(new QError('server', msg.message));
+            return;
+          }
+          this.emit('error', msg);
+          return;
+        case 'session-expired':
+          this.fatal = true;
+          this.emit('session-expired', msg);
+          return;
+        default:
+          this.emit(msg.type, msg);
+      }
+    }
+
+    markReady() {
+      this.ready = true;
+      this.retries = 0;
+      this.flush();
+    }
+
+    settleWaiter(msg) {
+      const w = this.waiter;
+      this.waiter = null;
+      if (w) w.resolve(msg);
+    }
+
+    failWaiter(err) {
+      const w = this.waiter;
+      this.waiter = null;
+      this.close(false);
+      if (w) w.reject(err);
+    }
+
+    onClose(ws, e) {
+      if (ws !== this.ws) return;
+      this.ws = null;
+      this.ready = false;
+      this.stopPing();
+      Log.info('signal', 'server connection closed (' + e.code + (e.reason ? ' ' + e.reason : '') + ')');
+      if (this.closed) return;
+      if (this.waiter) {
+        this.failWaiter(new QError('server', 'Could not reach the QSend server. Check your internet connection and try again.'));
+        return;
+      }
+      if (this.fatal) return;
+      if (!this.token) {
+        this.emit('lost', { resumable: false });
+        return;
+      }
+      this.scheduleResume();
+    }
+
+    scheduleResume() {
+      if (this.closed || this.retryTimer || this.ws) return;
+      if (this.retries >= T.RESUME_TRIES) {
+        this.emit('lost', { resumable: true });
+        return;
+      }
+      const delay = Math.min(8000, 400 * Math.pow(2, this.retries++));
+      this.emit('reconnecting', { attempt: this.retries });
+      this.retryTimer = setTimeout(() => {
+        this.retryTimer = null;
+        if (!this.closed && !this.ws) this.open(true);
+      }, delay);
+    }
+
+    /** Mobile browsers kill sockets in the background: reconnect as soon as the page is visible. */
+    nudge() {
+      if (this.closed || this.fatal || !this.token || this.ws) return;
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+      this.retries = 0;
+      this.open(true);
+    }
+
+    send(obj) {
+      if (this.ws && this.ws.readyState === WebSocket.OPEN && this.ready) {
+        this.raw(obj);
+        return true;
+      }
+      if (this.queue.length < 300) this.queue.push(obj);
+      return false;
+    }
+
+    raw(obj) {
+      try { this.ws.send(JSON.stringify(obj)); } catch (e) { Log.warn('signal', 'send failed', e && e.message); }
+    }
+
+    flush() {
+      const q = this.queue;
+      this.queue = [];
+      for (const m of q) this.send(m);
+    }
+
+    startPing() {
+      this.stopPing();
+      this.pingTimer = setInterval(() => {
+        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+          try { this.ws.send('ping'); } catch (e) { /* ignore */ }
+        }
+      }, T.PING);
+    }
+
+    stopPing() {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+
+    /** endSession: also tells the server to delete the room for both devices. */
+    close(endSession) {
+      this.closed = true;
+      clearTimeout(this.retryTimer);
+      this.stopPing();
+      const ws = this.ws;
+      this.ws = null;
+      if (ws) {
+        try {
+          if (endSession && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'done' }));
+          ws.close(1000, 'bye');
+        } catch (e) { /* ignore */ }
+      }
+    }
+  }
+
+  // ════════════════════════════════════════════════════════════════
+  // 5. WEBRTC LINK — the sender always makes the offer, so roles never
+  //    collide. Every attempt has an id (nid); stale messages are ignored.
+  // ════════════════════════════════════════════════════════════════
+
+  class PeerLink {
+    constructor(opts) {
+      this.role = opts.role;           // 'sender' | 'receiver'
+      this.signal = opts.signal;
+      this.cb = opts;                  // onOpen, onClose, onRoute, onState, onFailed, onLegacy
+      this.pc = null;
+      this.dc = null;
+      this.nid = null;
+      this.attempt = 0;
+      this.localReady = false;
+      this.localQueue = [];
+      this.remoteQueue = [];
+      this.timer = null;
+      this.graceTimer = null;
+      this.restarting = false;
+      this.closed = false;
+      this.paused = false;
+      this.relay = false;
+      this.chain = Promise.resolve();
+    }
+
+    isOpen() {
+      return !!(this.dc && this.dc.readyState === 'open');
+    }
+
+    handle(msg) {
+      this.chain = this.chain
+        .then(() => this.process(msg))
+        .catch((e) => Log.warn('p2p', 'could not apply a signaling message', e && e.message));
+    }
+
+    async process(msg) {
+      if (this.closed) return;
+      if (msg.type === 'offer' && this.role === 'receiver') return this.onOffer(msg);
+      if (msg.type === 'answer' && this.role === 'sender') return this.onAnswer(msg);
+      if (msg.type === 'ice') return this.onIce(msg);
+      return undefined;
+    }
+
+    /** Sender: start (or restart) a connection attempt. */
+    async start(reason) {
+      if (this.role !== 'sender' || this.closed) return;
+      if (this.isOpen()) return;
+      this.paused = false;
+      this.attempt++;
+      if (this.attempt > T.P2P_ATTEMPTS) {
+        this.fail();
+        return;
+      }
+      Log.info('p2p', 'connecting (attempt ' + this.attempt + '/' + T.P2P_ATTEMPTS + (reason ? ', ' + reason : '') + ')');
+      const nid = randId();
+      this.reset(nid);
+      const cfg = await getIceConfig();
+      if (this.nid !== nid || this.closed) return;
+      this.relay = cfg.relay;
+      const pc = this.createPc(nid, cfg);
+      this.wireDc(pc.createDataChannel('qsend', { ordered: true }), nid);
+      try {
+        const offer = await pc.createOffer();
+        if (this.nid !== nid) return;
+        await pc.setLocalDescription(offer);
+        if (this.nid !== nid) return;
+        this.signal.send({ type: 'offer', nid, sdp: { type: 'offer', sdp: pc.localDescription.sdp }, app: VERSION });
+        this.localReady = true;
+        this.flushLocal();
+        this.armTimer(nid);
+      } catch (e) {
+        Log.error('p2p', 'could not create an offer', e && e.message);
+        this.armTimer(nid, 1500);
+      }
+    }
+
+    pause() {
+      clearTimeout(this.timer);
+      clearTimeout(this.graceTimer);
+      this.paused = true;
+      this.attempt = 0;
+      if (!this.isOpen()) this.teardownPc();
+    }
+
+    reset(nid) {
+      this.teardownPc();
+      this.nid = nid;
+      this.localReady = false;
+      this.localQueue = [];
+      this.remoteQueue = [];
+    }
+
+    createPc(nid, cfg) {
+      const pc = new RTCPeerConnection({ iceServers: cfg.iceServers });
+      this.pc = pc;
+      const counts = { host: 0, srflx: 0, prflx: 0, relay: 0 };
+      pc.onicecandidate = (e) => {
+        if (this.nid !== nid) return;
+        const c = e.candidate;
+        if (!c) {
+          Log.info('p2p', 'local network candidates: ' + Object.keys(counts).map((k) => k + ' ' + counts[k]).join(', '));
+          return;
+        }
+        if (!c.candidate) return; // end-of-candidates marker
+        const typ = (/ typ (\w+)/.exec(c.candidate) || [])[1];
+        if (typ in counts) counts[typ]++;
+        const msg = {
+          type: 'ice',
+          nid,
+          candidate: { candidate: c.candidate, sdpMid: c.sdpMid, sdpMLineIndex: c.sdpMLineIndex, usernameFragment: c.usernameFragment },
+        };
+        if (this.localReady) this.signal.send(msg);
+        else this.localQueue.push(msg);
+      };
+      pc.onicecandidateerror = (e) => {
+        if (e && e.errorCode && e.errorCode !== 701) Log.info('p2p', 'ICE server ' + (e.url || '') + ' error ' + e.errorCode + ' ' + (e.errorText || ''));
+      };
+      pc.oniceconnectionstatechange = () => this.onIceState(pc, nid);
+      pc.onconnectionstatechange = () => {
+        if (this.pc !== pc) return;
+        Log.info('p2p', 'connection ' + pc.connectionState);
+        if (pc.connectionState === 'failed') this.onIceState(pc, nid, 'failed');
+      };
+      return pc;
+    }
+
+    async onOffer(msg) {
+      if (!msg.nid || !msg.sdp || typeof msg.sdp.sdp !== 'string') {
+        if (this.cb.onLegacy) this.cb.onLegacy();
+        return;
+      }
+      const nid = msg.nid;
+      let pc = this.pc;
+      if (nid !== this.nid || !pc || pc.signalingState === 'closed') {
+        Log.info('p2p', 'received a connection offer');
+        this.reset(nid);
+        const cfg = await getIceConfig();
+        if (this.nid !== nid || this.closed) return;
+        this.relay = cfg.relay;
+        pc = this.createPc(nid, cfg);
+        pc.ondatachannel = (e) => {
+          if (this.nid === nid) this.wireDc(e.channel, nid);
+        };
+      } else if (pc.signalingState === 'stable') {
+        Log.info('p2p', 'received an ICE-restart offer');
+        this.localReady = false;
+      } else {
+        Log.warn('p2p', 'ignoring an offer in state ' + pc.signalingState);
+        return;
+      }
+      await pc.setRemoteDescription({ type: 'offer', sdp: msg.sdp.sdp });
+      if (this.nid !== nid) return;
+      await this.flushRemote();
+      const answer = await pc.createAnswer();
+      if (this.nid !== nid) return;
+      await pc.setLocalDescription(answer);
+      if (this.nid !== nid) return;
+      this.signal.send({ type: 'answer', nid, sdp: { type: 'answer', sdp: pc.localDescription.sdp } });
+      this.localReady = true;
+      this.flushLocal();
+    }
+
+    async onAnswer(msg) {
+      if (msg.nid !== this.nid || !this.pc || !msg.sdp) return;
+      if (this.pc.signalingState !== 'have-local-offer') {
+        Log.info('p2p', 'ignoring a duplicate answer');
+        return;
+      }
+      await this.pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp.sdp });
+      await this.flushRemote();
+    }
+
+    async onIce(msg) {
+      if (msg.failed && this.role === 'receiver') {
+        this.fail();
+        return;
+      }
+      if (msg.restart) {
+        if (this.role === 'sender' && msg.nid === this.nid) this.recover('the other device asked to reconnect');
+        return;
+      }
+      if (!msg.candidate || !msg.candidate.candidate || msg.nid !== this.nid) return;
+      if (!this.pc || !this.pc.remoteDescription) {
+        this.remoteQueue.push(msg.candidate);
+        return;
+      }
+      try {
+        await this.pc.addIceCandidate(msg.candidate);
+      } catch (e) {
+        Log.info('p2p', 'skipped a remote candidate', e && e.message);
+      }
+    }
+
+    async flushRemote() {
+      const q = this.remoteQueue;
+      this.remoteQueue = [];
+      for (const c of q) {
+        try { await this.pc.addIceCandidate(c); } catch (e) { Log.info('p2p', 'skipped a remote candidate', e && e.message); }
+      }
+    }
+
+    flushLocal() {
+      const q = this.localQueue;
+      this.localQueue = [];
+      for (const m of q) this.signal.send(m);
+    }
+
+    onIceState(pc, nid, forced) {
+      if (this.pc !== pc || this.nid !== nid) return;
+      const st = forced || pc.iceConnectionState;
+      if (!forced) Log.info('p2p', 'ICE ' + st);
+      if (this.cb.onState) this.cb.onState(st);
+      if (st === 'connected' || st === 'completed') {
+        clearTimeout(this.graceTimer);
+        this.graceTimer = null;
+        this.reportRoute(pc);
+      } else if (st === 'disconnected') {
+        clearTimeout(this.graceTimer);
+        this.graceTimer = setTimeout(() => {
+          if (this.pc === pc && pc.iceConnectionState === 'disconnected') this.recover('connection interrupted');
+        }, T.ICE_GRACE);
+      } else if (st === 'failed') {
+        this.recover('connection failed');
+      }
+    }
+
+    recover(reason) {
+      if (this.closed || this.paused) return;
+      if (this.role === 'receiver') {
+        Log.info('p2p', 'asking the sender to reconnect (' + reason + ')');
+        this.signal.send({ type: 'ice', nid: this.nid, restart: true });
+        return;
+      }
+      if (this.isOpen()) this.iceRestart(reason);
+      else this.start(reason);
+    }
+
+    async iceRestart(reason) {
+      const pc = this.pc;
+      const nid = this.nid;
+      if (this.restarting || !pc || pc.signalingState !== 'stable') return;
+      this.restarting = true;
+      Log.info('p2p', 'restarting ICE (' + reason + ')');
+      // New candidates must not reach the other side before the offer that defines them.
+      this.localReady = false;
+      try {
+        const offer = await pc.createOffer({ iceRestart: true });
+        if (this.pc !== pc) return;
+        await pc.setLocalDescription(offer);
+        if (this.pc !== pc) return;
+        this.signal.send({ type: 'offer', nid, sdp: { type: 'offer', sdp: pc.localDescription.sdp } });
+      } catch (e) {
+        Log.warn('p2p', 'ICE restart failed', e && e.message);
+      } finally {
+        if (this.pc === pc) {
+          this.localReady = true;
+          this.flushLocal();
+        }
+        setTimeout(() => { this.restarting = false; }, 4000);
+      }
+    }
+
+    armTimer(nid, ms) {
+      clearTimeout(this.timer);
+      if (this.role !== 'sender') return;
+      this.timer = setTimeout(() => {
+        if (this.nid === nid && !this.isOpen() && !this.paused) this.start('timed out');
+      }, ms || T.P2P_ATTEMPT);
+    }
+
+    fail() {
+      if (this.closed) return;
+      clearTimeout(this.timer);
+      Log.error('p2p', 'giving up: no working network path between the devices');
+      if (this.role === 'sender') this.signal.send({ type: 'ice', nid: this.nid, failed: true });
+      this.teardownPc();
+      if (this.cb.onFailed) this.cb.onFailed(this.relay);
+    }
+
+    wireDc(dc, nid) {
+      this.dc = dc;
+      dc.binaryType = 'arraybuffer';
+      let opened = false;
+      const onOpen = () => {
+        if (opened || this.nid !== nid || this.dc !== dc) return;
+        opened = true;
+        clearTimeout(this.timer);
+        this.attempt = 0;
+        Log.info('p2p', 'data channel open');
+        this.cb.onOpen(dc, this.pc);
+      };
+      dc.addEventListener('open', onOpen);
+      dc.addEventListener('close', () => {
+        Log.info('p2p', 'data channel closed');
+        if (this.dc === dc && opened && this.cb.onClose) this.cb.onClose();
+      });
+      dc.addEventListener('error', (e) => {
+        const err = e && (e.error || e);
+        Log.warn('p2p', 'data channel error', err && (err.message || err.errorDetail || String(err)));
+      });
+      if (dc.readyState === 'open') setTimeout(onOpen, 0);
+    }
+
+    async reportRoute(pc) {
+      try {
+        const stats = await pc.getStats();
+        let pair = null;
+        stats.forEach((r) => {
+          if (r.type === 'transport' && r.selectedCandidatePairId) pair = stats.get(r.selectedCandidatePairId) || pair;
+        });
+        if (!pair) {
+          stats.forEach((r) => {
+            if (!pair && r.type === 'candidate-pair' && (r.selected || (r.nominated && r.state === 'succeeded'))) pair = r;
+          });
+        }
+        if (!pair) return;
+        const l = stats.get(pair.localCandidateId);
+        const r = stats.get(pair.remoteCandidateId);
+        const lt = l && (l.candidateType || l.type);
+        const rt = r && (r.candidateType || r.type);
+        const info = {
+          relay: lt === 'relay' || rt === 'relay',
+          local: lt === 'host' && rt === 'host',
+          protocol: l && (l.protocol || l.transport),
+        };
+        Log.info('p2p', 'route: ' + lt + ' ↔ ' + rt + ' over ' + (info.protocol || '?') + (info.relay ? ' (TURN relay)' : ''));
+        if (this.cb.onRoute) this.cb.onRoute(info);
+      } catch (e) { /* stats are best-effort */ }
+    }
+
+    teardownPc() {
+      clearTimeout(this.timer);
+      clearTimeout(this.graceTimer);
+      const dc = this.dc;
+      const pc = this.pc;
+      this.dc = null;
+      this.pc = null;
+      if (dc) { try { dc.close(); } catch (e) { /* ignore */ } }
+      if (pc) {
+        pc.onicecandidate = null;
+        pc.oniceconnectionstatechange = null;
+        pc.onconnectionstatechange = null;
+        pc.ondatachannel = null;
+        try { pc.close(); } catch (e) { /* ignore */ }
+      }
+    }
+
+    close() {
+      this.closed = true;
+      this.teardownPc();
+    }
+  }
+
+  // ════════════════════════════════════════════════════════════════
+  // 6. SECURE CHANNEL — authenticated key exchange + AES-256-GCM frames
+  //
+  //   sender → {hello, commit = SHA-256(senderPub)}
+  //   receiver → {hello, receiverPub, keyed}
+  //   sender → {reveal, senderPub}        (commitment makes the security code unforgeable)
+  //   both: ECDH P-256 → HKDF-SHA-256 → one AES key per direction
+  //         HKDF salt = the link secret from the URL fragment (#k=…), which
+  //         never reaches any server. With it, a tampered connection simply
+  //         cannot decrypt. Without it (code typed by hand), users compare a
+  //         4-symbol security code.
+  //   every frame: [kind][AES-GCM(counter IV, AAD=kind)] — reordered,
+  //   replayed or modified frames fail to decrypt.
+  // ════════════════════════════════════════════════════════════════
+
+  const KIND_CONTROL = 1;
+  const KIND_DATA = 2;
+
+  class SecureChannel {
+    constructor(opts) {
+      this.dc = opts.dc;
+      this.role = opts.role;
+      this.secret = opts.secret || null;
+      this.cb = opts;
+      this.state = 'init';
+      this.rx = Promise.resolve();
+      this.tx = Promise.resolve();
+      this.sendSeq = 0;
+      this.recvSeq = 0;
+      this.peerConfirmed = false;
+      this.keyed = false;
+    }
+
+    start() {
+      this.dc.onmessage = (e) => {
+        const data = e.data;
+        this.rx = this.rx.then(() => this.receive(data)).catch((err) => this.fail(err));
+      };
+      this.keysReady = (async () => {
+        this.kp = await subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
+        this.pub = new Uint8Array(await subtle.exportKey('raw', this.kp.publicKey));
+      })();
+      this.keysReady.then(async () => {
+        if (this.role !== 'sender') return;
+        const commit = new Uint8Array(await subtle.digest('SHA-256', this.pub));
+        this.sendJson({ t: 'hello', proto: PROTO, app: VERSION, role: 'sender', commit: b64u(commit) });
+      }).catch((err) => this.fail(err));
+      this.timer = setTimeout(() => {
+        if (this.state !== 'ready' && this.state !== 'failed' && this.state !== 'closed') this.fail(new QError('handshake-timeout'));
+      }, T.HANDSHAKE);
+    }
+
+    async receive(data) {
+      await this.keysReady;
+      if (this.state === 'failed' || this.state === 'closed') return;
+      if (typeof data === 'string') {
+        await this.onHandshake(data);
+        return;
+      }
+      if (typeof Blob !== 'undefined' && data instanceof Blob) data = await data.arrayBuffer();
+      if (!this.recvKey) throw new QError('protocol', null, 'encrypted frame before key exchange');
+      const u8 = new Uint8Array(data);
+      if (u8.length < 17) throw new QError('protocol', null, 'short frame');
+      const kind = u8[0];
+      let plain;
+      try {
+        plain = await subtle.decrypt({ name: 'AES-GCM', iv: counterIv(this.recvSeq), additionalData: u8.subarray(0, 1) }, this.recvKey, u8.subarray(1));
+      } catch (e) {
+        throw new QError('auth', null, 'frame ' + this.recvSeq + ' failed authentication');
+      }
+      this.recvSeq++;
+      if (kind === KIND_CONTROL) {
+        const msg = JSON.parse(td.decode(plain));
+        if (msg.t === 'confirm') {
+          this.peerConfirmed = true;
+          this.maybeReady();
+          return;
+        }
+        if (!this.peerConfirmed) throw new QError('protocol');
+        this.cb.onControl(msg);
+      } else if (kind === KIND_DATA) {
+        if (!this.peerConfirmed) throw new QError('protocol');
+        this.cb.onData(plain);
+      } else {
+        throw new QError('protocol', null, 'unknown frame kind ' + kind);
+      }
+    }
+
+    async onHandshake(text) {
+      let msg;
+      try { msg = JSON.parse(text); } catch (e) { throw new QError('protocol', null, 'unreadable handshake'); }
+      if (!msg || typeof msg !== 'object') throw new QError('protocol');
+      if (msg.type && !msg.t) throw new QError('legacy'); // pre-v2 app ('ecdh-key', 'file-meta'…)
+      if (msg.t === 'abort') throw new QError('peer-abort', msg.reason === 'auth' ? QError.text('auth') : null);
+
+      if (msg.t === 'hello') {
+        if (msg.proto !== PROTO) throw new QError('version', null, 'peer app ' + msg.app);
+        this.peerApp = typeof msg.app === 'string' ? msg.app : '?';
+        if (this.role === 'receiver') {
+          if (msg.role !== 'sender' || typeof msg.commit !== 'string') throw new QError('protocol');
+          this.peerCommit = unb64u(msg.commit);
+          this.sendJson({ t: 'hello', proto: PROTO, app: VERSION, role: 'receiver', pub: b64u(this.pub), keyed: !!this.secret });
+        } else {
+          if (msg.role !== 'receiver' || typeof msg.pub !== 'string') throw new QError('protocol');
+          this.peerPub = checkPub(unb64u(msg.pub));
+          this.keyed = msg.keyed === true;
+          this.sendJson({ t: 'reveal', pub: b64u(this.pub) });
+          await this.deriveKeys(this.pub, this.peerPub);
+        }
+        return;
+      }
+
+      if (msg.t === 'reveal' && this.role === 'receiver') {
+        if (!this.peerCommit || typeof msg.pub !== 'string') throw new QError('protocol');
+        const peerPub = checkPub(unb64u(msg.pub));
+        const digest = new Uint8Array(await subtle.digest('SHA-256', peerPub));
+        if (!equalBytes(digest, this.peerCommit)) throw new QError('auth', null, 'commitment mismatch');
+        this.peerPub = peerPub;
+        this.keyed = !!this.secret;
+        await this.deriveKeys(peerPub, this.pub);
+        return;
+      }
+      throw new QError('protocol', null, 'unexpected handshake message ' + msg.t);
+    }
+
+    async deriveKeys(senderPub, receiverPub) {
+      const peerKey = await subtle.importKey('raw', this.peerPub, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+      const shared = await subtle.deriveBits({ name: 'ECDH', public: peerKey }, this.kp.privateKey, 256);
+      const transcript = new Uint8Array(await subtle.digest('SHA-256', concatBytes(te.encode('QSend v2 transcript'), senderPub, receiverPub)));
+      const ikm = await subtle.importKey('raw', shared, 'HKDF', false, ['deriveKey', 'deriveBits']);
+      const salt = this.keyed ? this.secret : new Uint8Array(32);
+      const aesKey = (label) => subtle.deriveKey(
+        { name: 'HKDF', hash: 'SHA-256', salt, info: concatBytes(te.encode(label), transcript) },
+        ikm, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'],
+      );
+      const s2r = await aesKey('QSend v2 sender to receiver');
+      const r2s = await aesKey('QSend v2 receiver to sender');
+      this.sendKey = this.role === 'sender' ? s2r : r2s;
+      this.recvKey = this.role === 'sender' ? r2s : s2r;
+      const sasBits = new Uint8Array(await subtle.deriveBits(
+        { name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(32), info: concatBytes(te.encode('QSend v2 security code'), transcript) },
+        ikm, 32,
+      ));
+      const n = (sasBits[0] << 16) | (sasBits[1] << 8) | sasBits[2];
+      this.sas = [18, 12, 6, 0].map((shift) => SAS_SYMBOLS[(n >> shift) & 63]);
+      this.kp = null; // forget the private key
+      this.state = 'keyed';
+      await this.sendControl({ t: 'confirm' });
+      this.maybeReady();
+    }
+
+    maybeReady() {
+      if (this.state !== 'keyed' || !this.peerConfirmed) return;
+      this.state = 'ready';
+      clearTimeout(this.timer);
+      this.cb.onReady({ keyed: this.keyed, sas: this.sas, peerApp: this.peerApp });
+    }
+
+    sendJson(obj) {
+      if (this.dc.readyState === 'open') this.dc.send(JSON.stringify(obj));
+    }
+
+    sendControl(obj) {
+      return this.sendFrame(KIND_CONTROL, te.encode(JSON.stringify(obj)));
+    }
+
+    sendData(bytes) {
+      return this.sendFrame(KIND_DATA, bytes);
+    }
+
+    sendFrame(kind, payload) {
+      const job = this.tx.then(async () => {
+        if (this.state === 'failed' || this.state === 'closed' || this.dc.readyState !== 'open') throw new QError('closed');
+        const iv = counterIv(this.sendSeq++);
+        const ct = new Uint8Array(await subtle.encrypt({ name: 'AES-GCM', iv, additionalData: new Uint8Array([kind]) }, this.sendKey, payload));
+        const frame = new Uint8Array(ct.length + 1);
+        frame[0] = kind;
+        frame.set(ct, 1);
+        this.dc.send(frame.buffer);
+      });
+      this.tx = job.catch(() => {});
+      return job;
+    }
+
+    fail(err) {
+      if (this.state === 'failed' || this.state === 'closed') return;
+      const q = err instanceof QError ? err : new QError('protocol', null, err && err.message);
+      this.state = 'failed';
+      clearTimeout(this.timer);
+      if (q.code !== 'peer-abort') {
+        try { this.sendJson({ t: 'abort', reason: q.code }); } catch (e) { /* ignore */ }
+      }
+      this.cb.onError(q);
+    }
+
+    close() {
+      this.state = 'closed';
+      clearTimeout(this.timer);
+      if (this.dc) this.dc.onmessage = null;
+    }
+  }
+
+  function checkPub(bytes) {
+    if (bytes.length !== 65 || bytes[0] !== 4) throw new QError('protocol', null, 'bad public key');
+    return bytes;
+  }
+
+  // ════════════════════════════════════════════════════════════════
+  // 7. TRANSFER — files are streamed as encrypted chunks. The receiver
+  //    acknowledges progress, so memory stays bounded on both sides.
+  // ════════════════════════════════════════════════════════════════
+
+  function chunkSizeFor(pc) {
+    const max = pc && pc.sctp && pc.sctp.maxMessageSize;
+    return max && max >= X.CHUNK_MAX + 1024 ? X.CHUNK_MAX : X.CHUNK_MIN;
+  }
+
+  class Outgoing {
+    constructor(chan, dc, chunk) {
+      this.chan = chan;
+      this.dc = dc;
+      this.chunk = chunk;
+      this.sent = 0;
+      this.acked = 0;
+      this.waiters = [];
+      this.batches = {};
+      this.cancelled = false;
+      dc.bufferedAmountLowThreshold = X.LOW;
+      dc.addEventListener('bufferedamountlow', () => this.wake());
+    }
+
+    wake() {
+      const w = this.waiters;
+      this.waiters = [];
+      for (const fn of w) fn();
+    }
+
+    sleep(ms) {
+      return new Promise((resolve) => {
+        const t = setTimeout(resolve, ms);
+        this.waiters.push(() => { clearTimeout(t); resolve(); });
+      });
+    }
+
+    async room() {
+      while (!this.cancelled && (this.sent - this.acked > X.WINDOW || this.dc.bufferedAmount > X.HIGH)) {
+        if (this.dc.readyState !== 'open') throw new QError('closed');
+        await this.sleep(250);
+      }
+      if (this.cancelled) throw new QError('cancelled');
+      if (this.dc.readyState !== 'open') throw new QError('closed');
+    }
+
+    /** files: File[]; view: UI callbacks. Resolves once the receiver has stored every file. */
+    async send(files, view) {
+      const id = randId();
+      const list = files.map((f, i) => ({
+        i,
+        name: f.name || 'file-' + (i + 1),
+        size: f.size,
+        type: f.type || 'application/octet-stream',
+        lastModified: f.lastModified || Date.now(),
+      }));
+      const total = list.reduce((a, f) => a + f.size, 0);
+      const done = deferred();
+      this.batches[id] = { done, view };
+      await this.chan.sendControl({ t: 'meta', batch: id, files: list, total });
+      let batchSent = 0;
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        view.fileStart(i);
+        await this.chan.sendControl({ t: 'file', batch: id, i });
+        let off = 0;
+        while (off < file.size) {
+          const end = Math.min(off + X.READ, file.size);
+          let block = null;
+          for (let tryNo = 1; !block; tryNo++) {
             try {
-              await state.pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
-              console.log('[ICE] Applied');
-            } catch(e) {
-              // Ignore ICE errors during perfect negotiation offer collisions
-              if (!state.ignoreOffer) console.warn('[ICE] Failed:', e.message);
+              block = await readBlob(file.slice(off, end));
+            } catch (e) {
+              // Phones occasionally fail a read (e.g. right after returning from the background): retry briefly.
+              if (tryNo >= 3) throw new QError('read', 'Could not read “' + file.name + '”. If it was changed or moved, pick it again.');
+              Log.warn('transfer', 'read failed, retrying: ' + (e && e.message));
+              await this.sleep(300 * tryNo);
             }
           }
-          break;
-
-        case 'error':
-          console.error('[WS] Error:', msg.message);
-          UI.status(`Signaling error: ${msg.message}`, 'error');
-          reject(new Error(msg.message));
-          break;
-
-        case 'session-expired':
-          if (!state.xferDone && (!state.pc || state.pc.connectionState !== 'connected')) {
-            UI.status('Session expired.', 'error');
-          } else {
-            console.log('[WS] Session expired — ignoring (xferDone or P2P active)');
+          if (block.length !== end - off) throw new QError('read', 'Could not read “' + file.name + '” completely.');
+          for (let p = 0; p < block.length; p += this.chunk) {
+            await this.room();
+            const piece = block.subarray(p, Math.min(p + this.chunk, block.length));
+            await this.chan.sendData(piece);
+            this.sent += piece.length;
+            batchSent += piece.length;
+            view.progress(i, off + p + piece.length, batchSent, total);
           }
-          break;
-
-        case 'peer-disconnected':
-          if (!state.xferDone) UI.status('Peer disconnected.', 'error');
-          break;
+          off = end;
+        }
+        await this.chan.sendControl({ t: 'eof', batch: id, i, size: file.size });
+        view.fileSent(i);
       }
+      await this.chan.sendControl({ t: 'end', batch: id });
+      view.allSent();
+      return done.promise;
+    }
+
+    onControl(msg) {
+      if (msg.t === 'ack') {
+        if (typeof msg.bytes === 'number' && msg.bytes > this.acked) {
+          this.acked = msg.bytes;
+          this.wake();
+        }
+        return;
+      }
+      const b = this.batches[msg.batch];
+      if (!b) return;
+      if (msg.t === 'got') b.view.fileDelivered(msg.i);
+      else if (msg.t === 'done') {
+        delete this.batches[msg.batch];
+        b.done.resolve();
+      }
+    }
+
+    cancel() {
+      this.cancelled = true;
+      this.wake();
+      for (const id of Object.keys(this.batches)) this.batches[id].done.reject(new QError('cancelled'));
+      this.batches = {};
+    }
+  }
+
+  class Incoming {
+    constructor(chan, view) {
+      this.chan = chan;
+      this.view = view;
+      this.total = 0;
+      this.lastAck = 0;
+      this.batch = null;
+      this.cur = null;
+    }
+
+    reply(msg) {
+      this.chan.sendControl(msg).catch(() => {});
+    }
+
+    onControl(msg) {
+      switch (msg.t) {
+        case 'meta': {
+          if (!Array.isArray(msg.files) || msg.files.length > 10000) throw new QError('protocol');
+          const files = msg.files.map((f, i) => {
+            const size = Number(f.size);
+            if (!isFinite(size) || size < 0 || size > Number.MAX_SAFE_INTEGER) throw new QError('protocol');
+            return {
+              i,
+              name: safeName(f.name),
+              size,
+              type: typeof f.type === 'string' && f.type.length < 200 ? f.type : 'application/octet-stream',
+              lastModified: Number(f.lastModified) || Date.now(),
+              received: 0,
+              parts: [],
+              partBytes: 0,
+              slabs: [],
+              file: null,
+              url: null,
+            };
+          });
+          this.batch = { id: msg.batch, files, total: files.reduce((a, f) => a + f.size, 0), received: 0 };
+          this.view.batch(this.batch);
+          return;
+        }
+        case 'file': {
+          const f = this.batch && this.batch.files[msg.i];
+          if (!f || msg.batch !== this.batch.id) throw new QError('protocol');
+          this.cur = f;
+          this.view.fileStart(f);
+          return;
+        }
+        case 'eof':
+          this.finishFile(msg);
+          return;
+        case 'end':
+          if (!this.batch || msg.batch !== this.batch.id) throw new QError('protocol');
+          this.lastAck = this.total;
+          this.reply({ t: 'ack', bytes: this.total });
+          this.reply({ t: 'done', batch: this.batch.id });
+          this.view.batchDone(this.batch);
+          return;
+        default:
+          return;
+      }
+    }
+
+    onData(buf) {
+      const f = this.cur;
+      if (!f) throw new QError('protocol', null, 'data outside a file');
+      f.parts.push(buf);
+      f.partBytes += buf.byteLength;
+      f.received += buf.byteLength;
+      this.batch.received += buf.byteLength;
+      this.total += buf.byteLength;
+      if (f.received > f.size) throw new QError('protocol', null, 'more data than announced');
+      if (f.partBytes >= X.SLAB) this.consolidate(f);
+      if (this.total - this.lastAck >= X.ACK) {
+        this.lastAck = this.total;
+        this.reply({ t: 'ack', bytes: this.total });
+      }
+      this.view.progress(f, this.batch);
+    }
+
+    consolidate(f) {
+      if (!f.parts.length) return;
+      f.slabs.push(new Blob(f.parts));
+      f.parts = [];
+      f.partBytes = 0;
+    }
+
+    finishFile(msg) {
+      const f = this.batch && this.batch.files[msg.i];
+      if (!f || f !== this.cur) throw new QError('protocol');
+      if (f.received !== f.size || msg.size !== f.size) {
+        throw new QError('integrity', '“' + f.name + '” arrived incomplete (' + f.received + ' of ' + f.size + ' bytes).');
+      }
+      this.consolidate(f);
+      let file;
+      try {
+        file = new File(f.slabs, f.name, { type: f.type, lastModified: f.lastModified });
+      } catch (e) {
+        file = new Blob(f.slabs, { type: f.type });
+      }
+      f.slabs = [];
+      f.file = file;
+      f.url = URL.createObjectURL(file);
+      this.cur = null;
+      this.lastAck = this.total;
+      this.reply({ t: 'ack', bytes: this.total });
+      this.reply({ t: 'got', batch: this.batch.id, i: f.i });
+      this.view.fileDone(f);
+    }
+  }
+
+  // ════════════════════════════════════════════════════════════════
+  // 8. UI
+  // ════════════════════════════════════════════════════════════════
+
+  const $ = (id) => document.getElementById(id);
+
+  function el(tag, cls, text) {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined) n.textContent = text;
+    return n;
+  }
+
+  const UI = {
+    init() {
+      $('app-version').textContent = VERSION;
+      const site = (location.host + location.pathname.replace(/index\.html$/, '')).replace(/\/$/, '');
+      $('site-host').textContent = site;
+      $('site-host-share').textContent = site;
+      const logBox = $('log');
+      logBox.textContent = Log.lines.join('\n') + (Log.lines.length ? '\n' : '');
+      Log.sink = (line) => {
+        logBox.textContent += line + '\n';
+        if (logBox.textContent.length > 200000) logBox.textContent = logBox.textContent.slice(-150000);
+        logBox.scrollTop = logBox.scrollHeight;
+      };
+    },
+
+    show(id, on) {
+      $(id).hidden = !on;
+    },
+
+    conn(state, label) {
+      $('conn').setAttribute('data-state', state);
+      $('conn-label').textContent = label;
+    },
+
+    status(text, kind) {
+      const s = $('status');
+      s.textContent = text || '';
+      s.className = 'status' + (kind ? ' ' + kind : '');
+      s.hidden = !text;
+    },
+
+    banner(kind, text, actions) {
+      const b = $('banner');
+      b.className = 'banner ' + kind;
+      $('banner-text').textContent = text;
+      const box = $('banner-actions');
+      box.textContent = '';
+      (actions || []).forEach((a) => {
+        const btn = el('button', 'btn ' + (a.primary ? 'primary' : 'ghost') + ' small', a.label);
+        btn.type = 'button';
+        btn.addEventListener('click', a.onClick);
+        box.appendChild(btn);
+      });
+      b.hidden = false;
+      if (kind === 'error' && b.scrollIntoView) b.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    },
+
+    clearBanner() {
+      $('banner').hidden = true;
+    },
+
+    enc(text, on) {
+      const e = $('enc-state');
+      e.textContent = text;
+      e.classList.toggle('on', !!on);
+    },
+
+    renderPicked(files, removable) {
+      const list = $('send-files');
+      list.textContent = '';
+      files.forEach((f, i) => {
+        const li = el('li', 'file-row');
+        li.appendChild(el('div', 'file-icon', fileIcon(f.name, f.type)));
+        const main = el('div', 'file-main');
+        main.appendChild(el('div', 'file-name', f.name || 'file'));
+        main.appendChild(el('div', 'file-meta', fmtBytes(f.size)));
+        li.appendChild(main);
+        if (removable) {
+          const rm = el('button', 'icon-btn', '✕');
+          rm.type = 'button';
+          rm.title = 'Remove';
+          rm.setAttribute('aria-label', 'Remove ' + (f.name || 'file'));
+          rm.addEventListener('click', () => removeFile(i));
+          li.appendChild(rm);
+        }
+        list.appendChild(li);
+      });
+      list.hidden = !files.length;
+      const total = files.reduce((a, f) => a + f.size, 0);
+      $('send-files-total').textContent = files.length > 1 ? files.length + ' files · ' + fmtBytes(total) : '';
+    },
+
+    showShare(code, url) {
+      $('share-code').textContent = code.slice(0, 3) + ' ' + code.slice(3);
+      renderQr($('qr'), url);
+      $('share-link-btn').hidden = !(navigator.share && /^https:/.test(url));
+    },
+
+    verify(box, info, isSender) {
+      const v = $(box);
+      v.textContent = '';
+      v.hidden = false;
+      if (info.keyed) {
+        v.className = 'verify ok';
+        v.appendChild(el('div', 'verify-title', '🔒 End-to-end encrypted · other device verified'));
+        v.appendChild(el('div', 'verify-sub', 'The secret in the link confirmed the other device. Nobody else — not even the server — can read your files.'));
+        return;
+      }
+      v.className = 'verify check';
+      v.appendChild(el('div', 'verify-title', '🔒 End-to-end encrypted — compare these symbols'));
+      const sas = el('div', 'sas');
+      sas.setAttribute('aria-label', 'Security code: ' + info.sas.join(' '));
+      info.sas.forEach((s) => sas.appendChild(el('span', '', s)));
+      v.appendChild(sas);
+      v.appendChild(el('div', 'verify-sub', isSender
+        ? 'The code was typed in by hand, so check that the receiving device shows the same four symbols before you send.'
+        : 'Check that the sending device shows the same four symbols. If they differ, tap “Start over”.'));
+    },
+
+    /** Both people compared the symbols: shrink the box to a confirmation. */
+    confirmed(box, sas) {
+      const v = $(box);
+      v.textContent = '';
+      v.hidden = false;
+      v.className = 'verify ok';
+      v.appendChild(el('div', 'verify-title', '🔒 End-to-end encrypted · symbols confirmed'));
+      const row = el('div', 'sas small');
+      row.setAttribute('aria-label', 'Security code: ' + sas.join(' '));
+      sas.forEach((s) => row.appendChild(el('span', '', s)));
+      v.appendChild(row);
+      UI.enc('Encrypted · verified', true);
+    },
+
+    route(info) {
+      if (info.relay) UI.conn('relay', 'Connected · via relay');
+      else UI.conn('ok', info.local ? 'Connected · local network' : 'Connected · direct');
+    },
+  };
+
+  /** One batch of files with progress bars, appended to a container (history is kept). */
+  function ProgressList(containerId, files) {
+    const box = $(containerId);
+    box.hidden = false;
+    const group = el('div', 'batch');
+    const list = el('ul', 'file-list');
+    const summary = el('div', 'summary');
+    group.appendChild(list);
+    group.appendChild(summary);
+    box.appendChild(group);
+    const rows = files.map((f) => {
+      const li = el('li', 'file-row');
+      li.setAttribute('data-state', 'queued');
+      li.appendChild(el('div', 'file-icon', fileIcon(f.name, f.type)));
+      const main = el('div', 'file-main');
+      main.appendChild(el('div', 'file-name', f.name));
+      const meta = el('div', 'file-meta');
+      const stat = el('span', 'file-stat', 'Waiting');
+      meta.appendChild(el('span', '', fmtBytes(f.size) + ' · '));
+      meta.appendChild(stat);
+      main.appendChild(meta);
+      const bar = el('div', 'bar');
+      const fill = el('div', 'bar-fill');
+      bar.appendChild(fill);
+      main.appendChild(bar);
+      li.appendChild(main);
+      const actions = el('div', 'file-actions');
+      li.appendChild(actions);
+      list.appendChild(li);
+      return { li, stat, fill, actions, size: f.size, done: 0 };
+    });
+    const total = files.reduce((a, f) => a + f.size, 0);
+    let doneBytes = 0;
+    let lastT = 0;
+    let lastB = 0;
+    let speed = 0;
+    let dirty = false;
+    let finished = false;
+    if (group.scrollIntoView) group.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+
+    function paint() {
+      dirty = false;
+      if (finished) return;
+      rows.forEach((r) => {
+        const state = r.li.getAttribute('data-state');
+        const pct = r.size ? Math.min(100, (r.done / r.size) * 100) : (state === 'queued' ? 0 : 100);
+        r.fill.style.width = pct.toFixed(1) + '%';
+        if (state === 'active' && r.size) r.stat.textContent = Math.floor(pct) + '%';
+      });
+      const now = performance.now();
+      if (!lastT) { lastT = now; lastB = doneBytes; }
+      if (now - lastT >= 800) {
+        const inst = ((doneBytes - lastB) / (now - lastT)) * 1000;
+        speed = speed ? speed * 0.6 + inst * 0.4 : inst;
+        lastT = now;
+        lastB = doneBytes;
+      }
+      const left = speed > 1 ? (total - doneBytes) / speed : NaN;
+      summary.textContent = fmtBytes(doneBytes) + ' of ' + fmtBytes(total) +
+        (doneBytes < total && speed > 1 ? ' · ' + fmtBytes(speed) + '/s · ' + fmtDuration(left) + ' left' : '');
+    }
+
+    function schedule() {
+      if (dirty) return;
+      dirty = true;
+      if (document.hidden) setTimeout(paint, 500);
+      else requestAnimationFrame(paint);
+    }
+
+    return {
+      rows,
+      setState(i, state, text) {
+        const r = rows[i];
+        r.li.setAttribute('data-state', state);
+        if (state === 'done') r.done = r.size;
+        if (text) r.stat.textContent = text;
+        schedule();
+      },
+      set(i, fileBytes, allBytes) {
+        rows[i].done = fileBytes;
+        doneBytes = allBytes;
+        schedule();
+      },
+      finish(text) {
+        doneBytes = total;
+        rows.forEach((r) => { r.fill.style.width = '100%'; });
+        finished = true;
+        summary.textContent = text;
+      },
     };
-
-    ws.onerror = (e) => { clearTimeout(timeout); console.error('[WS] Error:', e); reject(new Error('WebSocket error')); };
-    ws.onclose = () => console.log('[WS] Closed');
-  });
-}
-
-// ─── SPEED ────────────────────────────────────────────────────────
-
-function updateSpeed(bytes) {
-  const now = Date.now();
-  if (!state.lastSpeedTs) { state.lastSpeedTs=now; state.lastSpeedBytes=0; }
-  state.lastSpeedBytes += bytes;
-  const dt = now - state.lastSpeedTs;
-  if (dt >= 500) {
-    state.currentSpeed   = (state.lastSpeedBytes/dt)*1000;
-    state.lastSpeedTs    = now;
-    state.lastSpeedBytes = 0;
   }
-}
 
-// ─── UI ───────────────────────────────────────────────────────────
-
-const UI = {
-  status(msg, type='info') {
-    const el=document.getElementById('status-message');
-    if(!el) return;
-    el.innerHTML=esc(msg); el.className=`status-msg status-${type}`; el.style.display='block';
-  },
-  setEncStatus(text) {
-    const el=document.getElementById('enc-status');
-    if(el){ el.textContent=text; el.classList.toggle('active',!!text); }
-  },
-  setConnType(text) { const el=document.getElementById('conn-type'); if(el) el.textContent=text; },
-  setConnDot(s) {
-    const dot=document.getElementById('conn-dot');
-    if(!dot) return;
-    dot.className='conn-dot '+(s==='connected'||s==='completed'?'green':s==='checking'||s==='new'?'yellow':'red');
-  },
-  setLockState(locked) {
-    document.getElementById('lock-icon')?.classList.toggle('locked',locked);
-    this.setEncStatus(locked?'AES-256-GCM ✓':'Not encrypted');
-  },
-  showCode(code) {
-    const wrap=document.getElementById('code-display'),el=document.getElementById('session-code');
-    if(!wrap||!el) return;
-    el.textContent=code.slice(0,3)+' '+code.slice(3);
-    wrap.classList.remove('hidden');
-    renderQR(`${location.origin}${location.pathname}?receive=${code}`);
-  },
-  setSendProgressVisible(v) { document.getElementById('send-progress-wrap')?.classList.toggle('hidden',!v); },
-  setSendProgress(pct,spd) {
-    const p=Math.round(pct*100);
-    const bar=document.getElementById('send-bar'),lbl=document.getElementById('send-pct'),s=document.getElementById('send-speed');
-    if(bar){ bar.style.width=p+'%'; bar.setAttribute('aria-valuenow',p); }
-    if(lbl) lbl.textContent=p+'%';
-    if(s&&spd) s.textContent=fmtSpeed(spd);
-  },
-  showSendComplete() { document.getElementById('send-complete')?.classList.remove('hidden'); },
-  showReceiveMeta(meta) {
-    const el=document.getElementById('recv-meta');
-    if(!el) return;
-    el.innerHTML=`<span class="meta-name">${esc(meta.name)}</span><span class="meta-size">${fmt(meta.size)}</span>`;
-    el.classList.remove('hidden');
-    document.getElementById('recv-progress-wrap')?.classList.remove('hidden');
-  },
-  setRecvProgress(pct,spd) {
-    const p=Math.round(pct*100);
-    const bar=document.getElementById('recv-bar'),lbl=document.getElementById('recv-pct'),s=document.getElementById('recv-speed');
-    if(bar){ bar.style.width=p+'%'; bar.setAttribute('aria-valuenow',p); }
-    if(lbl) lbl.textContent=p+'%';
-    if(s&&spd) s.textContent=fmtSpeed(spd);
-  },
-  showReceiveComplete(hash) {
-    const el=document.getElementById('recv-complete');
-    if(!el) return;
-    el.innerHTML=`<div class="hash-label">SHA-256</div><div class="hash-value">${hash}</div>`;
-    el.classList.remove('hidden');
-    document.getElementById('recv-progress-wrap')?.classList.add('complete');
-  },
-};
-
-// ─── QR ───────────────────────────────────────────────────────────
-
-function renderQR(text) {
-  const c=document.getElementById('qr-container');
-  if(!c) return;
-  c.innerHTML=''; c.classList.remove('hidden');
-  if(typeof QRCode!=='undefined'){
-    new QRCode(c,{text,width:152,height:152,colorDark:'#00e5ff',colorLight:'#0a0f1a',correctLevel:QRCode.CorrectLevel.M});
-  } else {
-    c.textContent=text;
+  function renderQr(box, text) {
+    box.textContent = '';
+    if (typeof window.qrcode !== 'function') {
+      box.appendChild(el('div', 'qr-fallback', 'QR code unavailable — use the link or code below.'));
+      return;
+    }
+    const qr = window.qrcode(0, 'M');
+    qr.addData(text);
+    qr.make();
+    const n = qr.getModuleCount();
+    const quiet = 4;
+    const size = n + quiet * 2;
+    let d = '';
+    for (let r = 0; r < n; r++) {
+      let c = 0;
+      while (c < n) {
+        if (!qr.isDark(r, c)) { c++; continue; }
+        const start = c;
+        while (c < n && qr.isDark(r, c)) c++;
+        d += 'M' + (start + quiet) + ' ' + (r + quiet) + 'h' + (c - start) + 'v1h-' + (c - start) + 'z';
+      }
+    }
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 ' + size + ' ' + size);
+    svg.setAttribute('role', 'img');
+    svg.setAttribute('aria-label', 'QR code containing the receive link');
+    svg.setAttribute('shape-rendering', 'crispEdges');
+    const bg = document.createElementNS(ns, 'rect');
+    bg.setAttribute('width', String(size));
+    bg.setAttribute('height', String(size));
+    bg.setAttribute('fill', '#ffffff');
+    const path = document.createElementNS(ns, 'path');
+    path.setAttribute('d', d);
+    path.setAttribute('fill', '#060c18');
+    svg.appendChild(bg);
+    svg.appendChild(path);
+    box.appendChild(svg);
   }
-}
 
-// ─── INIT ─────────────────────────────────────────────────────────
-
-async function initSend()        { state.mode='send';    await connectSignaling(); }
-async function initReceive(code) { state.mode='receive'; await connectSignaling(code); }
-
-// ─── FILE QUEUE ───────────────────────────────────────────────────
-
-const fileQueue=[]; let queueActive=false;
-
-async function enqueueFile(f){ fileQueue.push(f); if(!queueActive) processQueue(); }
-
-async function processQueue(){
-  queueActive=true;
-  while(fileQueue.length>0){
-    state.file=fileQueue.shift();
-    showFileSelected(state.file);
-    if(state.keyReady) await startTransfer();
+  async function copyText(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (e) {
+      const ta = el('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.className = 'offscreen';
+      document.body.appendChild(ta);
+      ta.select();
+      let ok = false;
+      try { ok = document.execCommand('copy'); } catch (err) { ok = false; }
+      ta.remove();
+      return ok;
+    }
   }
-  queueActive=false;
-}
 
-// ─── DOM ──────────────────────────────────────────────────────────
+  function flash(btn, text) {
+    const old = btn.getAttribute('data-label') || btn.textContent;
+    btn.setAttribute('data-label', old);
+    btn.textContent = text;
+    setTimeout(() => { btn.textContent = old; }, 1600);
+  }
 
-function showFileSelected(file){
-  const el=document.getElementById('file-info');
-  if(!el) return;
-  el.innerHTML=`<div class="file-icon">${getFileIcon(file.name)}</div><div class="file-details"><div class="fn">${esc(file.name)}</div><div class="fs">${fmt(file.size)} · ${file.type||'unknown type'}</div></div>`;
-  el.classList.remove('hidden');
-  document.getElementById('send-btn').disabled=false;
-}
-UI.showFileSelected=showFileSelected;
+  function saveFile(f) {
+    const a = document.createElement('a');
+    a.href = f.url;
+    a.download = f.name;
+    a.rel = 'noopener';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
 
-function getFileIcon(name){
-  const ext=name.split('.').pop().toLowerCase();
-  return({pdf:'📄',zip:'🗜',rar:'🗜',gz:'🗜',tar:'🗜',mp4:'🎬',mov:'🎬',mkv:'🎬',avi:'🎬',mp3:'🎵',wav:'🎵',flac:'🎵',ogg:'🎵',jpg:'🖼',jpeg:'🖼',png:'🖼',gif:'🖼',webp:'🖼',svg:'🖼',doc:'📝',docx:'📝',txt:'📝',md:'📝',xls:'📊',xlsx:'📊',csv:'📊',exe:'⚙️',dmg:'⚙️',deb:'⚙️',apk:'⚙️'})[ext]||'📁';
-}
+  // Keep the screen on while waiting/transferring (a locked phone pauses everything).
+  const Wake = {
+    lock: null,
+    want: false,
+    async on() {
+      this.want = true;
+      if (this.lock || !('wakeLock' in navigator) || document.visibilityState !== 'visible') return;
+      try {
+        this.lock = await navigator.wakeLock.request('screen');
+        this.lock.addEventListener('release', () => { this.lock = null; });
+      } catch (e) { /* not allowed right now */ }
+    },
+    off() {
+      this.want = false;
+      if (this.lock) { try { this.lock.release(); } catch (e) { /* ignore */ } }
+      this.lock = null;
+    },
+  };
 
-function initDrop(){
-  const zone=document.getElementById('drop-zone');
-  if(!zone) return;
-  ['dragenter','dragover'].forEach(ev=>zone.addEventListener(ev,e=>{e.preventDefault();zone.classList.add('drag-over');}));
-  ['dragleave','drop'].forEach(ev=>zone.addEventListener(ev,e=>{
-    e.preventDefault(); zone.classList.remove('drag-over');
-    if(ev==='drop'&&e.dataTransfer.files.length){ Array.from(e.dataTransfer.files).forEach(enqueueFile); showFileSelected(e.dataTransfer.files[0]); }
-  }));
-  zone.addEventListener('click',()=>document.getElementById('file-input')?.click());
-  document.addEventListener('dragover',e=>e.preventDefault());
-  document.addEventListener('drop',e=>{
-    e.preventDefault();
-    if(e.dataTransfer.files.length&&state.mode!=='receive'){ Array.from(e.dataTransfer.files).forEach(enqueueFile); showFileSelected(e.dataTransfer.files[0]); }
-  });
-}
+  // ════════════════════════════════════════════════════════════════
+  // 9. CONTROLLER
+  // ════════════════════════════════════════════════════════════════
 
-function initCodeInput(){
-  const input=document.getElementById('receive-code-input');
-  if(!input) return;
-  input.addEventListener('input',()=>{ input.value=input.value.replace(/\D/g,'').slice(0,6); });
-  input.addEventListener('keydown',e=>{ if(e.key==='Enter') document.getElementById('receive-btn')?.click(); });
+  const S = {
+    mode: null,        // null | 'send' | 'recv'
+    phase: 'idle',
+    files: [],         // sender: files waiting to be sent
+    signal: null,
+    link: null,
+    chan: null,
+    out: null,
+    inc: null,
+    chunk: X.CHUNK_MIN,
+    code: null,
+    secret: null,
+    shareUrl: null,
+    keyed: false,
+    sas: null,
+    localOk: false,    // sender: user confirmed the symbols (manual-code sessions)
+    peerOk: false,     // sender: receiver confirmed the symbols
+    accepted: false,   // receiver: user confirmed the symbols
+    sending: false,
+    received: [],      // receiver: finished files (kept until "Start over")
+    waitTimer: null,
+    pastedSecret: null,
+  };
 
-  const urlCode=new URLSearchParams(location.search).get('receive');
-  if(urlCode&&/^\d{6}$/.test(urlCode)){
-    // Strip ?receive= from the URL immediately so that if the user navigates
-    // back or reloads, clicking "Send File" doesn't re-trigger receive mode.
-    // This is also why mobile was registering as the RECEIVER even when
-    // clicking Send — the ?receive= param was still in the URL from the QR scan.
-    history.replaceState(null,'',location.pathname);
+  // Phases
+  //   sender:   idle → creating → waiting → connecting → securing → [confirm] → sending ⇄ linked
+  //   receiver: idle → joining → connecting → securing → [confirm] → ready → receiving ⇄ received
+  //   both:     → ended | error
+  const SEND_CAN_ADD = ['waiting', 'confirm', 'sending', 'linked'];
 
-    input.value=urlCode;
-    document.getElementById('receive-panel')?.scrollIntoView({behavior:'smooth'});
+  function setPhase(p) {
+    S.phase = p;
+    document.body.setAttribute('data-phase', p);
+    render();
+  }
 
-    // Auto-connect as receiver when arriving via QR/link — no button needed.
-    UI.status('Connecting to sender…','info');
-    const btn=document.getElementById('receive-btn');
-    if(btn){ btn.disabled=true; btn.textContent='Connecting…'; }
-    initReceive(urlCode).catch(e=>{
-      UI.status(`Connection failed: ${e.message}`,'error');
-      if(btn){ btn.disabled=false; btn.textContent='Connect'; }
+  function render() {
+    const p = S.phase;
+    const send = S.mode === 'send';
+    const recv = S.mode === 'recv';
+    const over = p === 'ended' || p === 'error';
+    const canAdd = !S.mode || (send && SEND_CAN_ADD.indexOf(p) !== -1);
+    document.body.setAttribute('data-mode', S.mode || '');
+
+    // Send panel
+    UI.show('send-pick', !recv && !over && (canAdd || S.files.length > 0));
+    UI.show('drop-zone', canAdd);
+    $('drop-zone').classList.toggle('compact', send);
+    $('drop-hint').textContent = !send ? 'Choose files or drop them here' : p === 'sending' ? 'Add files to send next' : 'Add more files';
+    UI.renderPicked(S.files, canAdd);
+    UI.show('create-btn', !S.mode || (send && p === 'creating'));
+    $('create-btn').disabled = !S.files.length || p === 'creating';
+    $('create-btn').textContent = p === 'creating' ? 'Creating…' : 'Get share code';
+    UI.show('send-share', send && p === 'waiting');
+    UI.show('start-btn', send && p === 'confirm');
+    $('start-btn').disabled = S.localOk;
+    $('start-btn').textContent = S.localOk ? 'Waiting for the receiver to confirm…' : 'Symbols match — start transfer';
+    const n = S.files.length;
+    UI.show('send-more-btn', send && p === 'linked' && n > 0);
+    $('send-more-btn').textContent = 'Send ' + n + (n === 1 ? ' file' : ' files');
+
+    // Receive panel
+    UI.show('recv-enter', !send && (!S.mode || p === 'joining'));
+    $('code-input').disabled = p === 'joining';
+    $('join-btn').disabled = p === 'joining' || $('code-input').value.length !== 6;
+    $('join-btn').textContent = p === 'joining' ? 'Connecting…' : 'Connect';
+    UI.show('accept-btn', recv && p === 'confirm');
+
+    UI.show('reset-btn', !!S.mode);
+    $('reset-btn').textContent = S.sending || p === 'receiving' ? 'Stop' : 'Start over';
+  }
+
+  function isP2POpen() {
+    return !!(S.link && S.link.isOpen());
+  }
+
+  // ── Sender ─────────────────────────────────────────────────────
+
+  function addFiles(list) {
+    if (S.mode === 'recv') return;
+    if (S.mode && SEND_CAN_ADD.indexOf(S.phase) === -1) return;
+    const added = Array.prototype.slice.call(list || []).filter((f) => f && typeof f.size === 'number');
+    if (!added.length) return;
+    S.files = S.files.concat(added);
+    Log.info('files', 'added ' + added.length + ' file(s), ' + fmtBytes(added.reduce((a, f) => a + f.size, 0)));
+    if (IOS && added.some((f) => f.size > 1.5 * 1024 * 1024 * 1024)) {
+      UI.banner('warn', 'Very large files (over ~1.5 GB) can fail on iPhone/iPad because Safari limits how much memory a page may use.');
+    }
+    render();
+  }
+
+  function removeFile(i) {
+    S.files.splice(i, 1);
+    render();
+  }
+
+  async function createSession() {
+    if (!S.files.length || S.mode) return;
+    UI.clearBanner();
+    S.mode = 'send';
+    S.secret = randBytes(16);
+    setPhase('creating');
+    UI.conn('wait', 'Connecting…');
+    const sig = wireSignal(new Signal(SIGNAL_URL));
+    try {
+      const msg = await sig.start('send');
+      if (S.signal !== sig) return;
+      S.code = msg.code;
+      S.shareUrl = location.origin + location.pathname + (LOCAL ? location.search : '') + '#r=' + msg.code + '&k=' + b64u(S.secret);
+      UI.showShare(msg.code, S.shareUrl);
+      UI.conn('wait', 'Waiting for receiver');
+      UI.status('Waiting for the other device… keep this page open.');
+      setPhase('waiting');
+      Wake.on();
+    } catch (e) {
+      if (S.signal === sig || !S.signal) fail(e);
+    }
+  }
+
+  function onPeerJoined(msg) {
+    if (S.mode !== 'send' || ['waiting', 'connecting'].indexOf(S.phase) === -1) return;
+    if (isP2POpen()) return;
+    Log.info('session', 'receiver ' + (msg && msg.resumed ? 'is back' : 'joined') + (msg && msg.app ? ' (QSend ' + msg.app + ')' : ''));
+    setPhase('connecting');
+    UI.conn('wait', 'Connecting…');
+    UI.status('Receiver found — opening a direct, encrypted connection…');
+    const link = ensureLink('sender');
+    link.attempt = 0;
+    link.start('receiver joined');
+  }
+
+  function startTransferClicked() {
+    if (S.phase !== 'confirm' || S.localOk) return;
+    S.localOk = true;
+    render();
+    if (S.peerOk) {
+      UI.confirmed('send-verify', S.sas);
+      startSending();
+    } else {
+      UI.status('Waiting for the receiving device to confirm the symbols too…');
+    }
+  }
+
+  async function startSending() {
+    if (!S.out || S.sending) return;
+    if (!S.files.length) {
+      setPhase('linked');
+      UI.status('Connected securely — add files to send them.', 'ok');
+      return;
+    }
+    const files = S.files;
+    S.files = [];
+    S.sending = true;
+    setPhase('sending');
+    UI.status('Sending… keep QSend open on both devices until it finishes.');
+    Wake.on();
+    const pl = ProgressList('send-batches', files);
+    const view = {
+      fileStart: (i) => pl.setState(i, 'active', '0%'),
+      progress: (i, fileBytes, allBytes) => pl.set(i, fileBytes, allBytes),
+      fileSent: (i) => pl.setState(i, 'active', 'Sent — confirming…'),
+      fileDelivered: (i) => pl.setState(i, 'done', 'Delivered ✓'),
+      allSent: () => UI.status('All data sent — waiting for the receiver to confirm…'),
+    };
+    try {
+      await S.out.send(files, view);
+      const bytes = files.reduce((a, f) => a + f.size, 0);
+      pl.finish(fmtBytes(bytes) + ' delivered ✓');
+      Log.info('transfer', 'delivered ' + files.length + ' file(s), ' + fmtBytes(bytes));
+      S.sending = false;
+      if (S.files.length) {
+        setTimeout(startSending, 0); // files added while this batch was going
+        return;
+      }
+      setPhase('linked');
+      UI.status('Done — ' + (files.length === 1 ? 'the file' : 'all ' + files.length + ' files') + ' arrived intact. Add more files to send them over the same connection.', 'ok');
+      Wake.off();
+    } catch (e) {
+      S.sending = false;
+      if (S.phase !== 'error' && S.phase !== 'ended' && S.mode) fail(e);
+    }
+  }
+
+  // ── Receiver ───────────────────────────────────────────────────
+
+  async function joinSession(code, secret) {
+    if (S.mode || !/^\d{6}$/.test(code)) return;
+    UI.clearBanner();
+    S.mode = 'recv';
+    S.code = code;
+    S.secret = secret || null;
+    setPhase('joining');
+    UI.conn('wait', 'Connecting…');
+    const sig = wireSignal(new Signal(SIGNAL_URL));
+    ensureLink('receiver');
+    try {
+      const msg = await sig.start('recv', code);
+      if (S.signal !== sig) return;
+      setPhase('connecting');
+      UI.status(msg.peer === false
+        ? 'Joined — the sending device seems to be offline. Waiting for it to come back…'
+        : 'Joined — opening a direct, encrypted connection to the sender…');
+      Wake.on();
+      S.waitTimer = setTimeout(() => {
+        if (S.phase === 'connecting') UI.status('Still connecting… make sure QSend is still open on the sending device.');
+      }, T.WAIT_HINT);
+    } catch (e) {
+      if (S.signal !== sig) return;
+      teardown();
+      S.mode = null;
+      setPhase('idle');
+      UI.conn('idle', 'Ready');
+      UI.status('');
+      UI.banner('error', (e && e.message) || QError.text());
+    }
+  }
+
+  function acceptClicked() {
+    if (S.mode !== 'recv' || S.phase !== 'confirm' || !S.chan) return;
+    S.accepted = true;
+    S.chan.sendControl({ t: 'accept' }).catch(() => {});
+    UI.confirmed('recv-verify', S.sas);
+    setPhase('ready');
+    UI.status('Confirmed — waiting for the sender to start the transfer…');
+  }
+
+  function receiverView() {
+    let pl = null;
+    return {
+      batch(batch) {
+        clearTimeout(S.waitTimer);
+        setPhase('receiving');
+        UI.status('Receiving ' + batch.files.length + (batch.files.length === 1 ? ' file' : ' files') + '… keep QSend open until it finishes.');
+        Wake.on();
+        pl = ProgressList('recv-batches', batch.files);
+      },
+      fileStart(f) { pl.setState(f.i, 'active', '0%'); },
+      progress(f, batch) { pl.set(f.i, f.received, batch.received); },
+      fileDone(f) {
+        S.received.push(f);
+        pl.setState(f.i, 'done', 'Received ✓');
+        addSaveButtons(pl.rows[f.i], f);
+        if (!IOS) saveFile(f); // desktop & Android: straight to Downloads
+      },
+      batchDone(batch) {
+        pl.finish(fmtBytes(batch.total) + ' received ✓');
+        setPhase('received');
+        Wake.off();
+        UI.status(IOS
+          ? 'All files received ✓ Tap “Save” to keep each one (or “Share” → Save to Photos / Files).'
+          : 'All files received ✓ They are in your Downloads folder.', 'ok');
+        updateShareAll();
+      },
+    };
+  }
+
+  function canShareFiles(files) {
+    if (!MOBILE || !navigator.canShare || !files.length) return false;
+    try { return navigator.canShare({ files }); } catch (e) { return false; }
+  }
+
+  function addSaveButtons(row, f) {
+    const save = el('button', 'btn ghost small', IOS ? 'Save' : 'Download again');
+    save.type = 'button';
+    save.addEventListener('click', () => saveFile(f));
+    row.actions.appendChild(save);
+    if (f.file instanceof File && canShareFiles([f.file])) {
+      const share = el('button', 'btn ghost small', 'Share');
+      share.type = 'button';
+      share.addEventListener('click', () => {
+        navigator.share({ files: [f.file] }).catch((e) => {
+          if (e && e.name !== 'AbortError') Log.warn('save', 'share failed: ' + e.message);
+        });
+      });
+      row.actions.appendChild(share);
+    }
+    if (/^image\/(png|jpe?g|gif|webp|avif|bmp)$/.test(f.type) && f.size < 30 * 1024 * 1024) {
+      const img = el('img', 'thumb');
+      img.alt = '';
+      img.decoding = 'async';
+      img.src = f.url;
+      row.li.appendChild(img);
+    }
+  }
+
+  function updateShareAll() {
+    const files = S.received.map((f) => f.file).filter((f) => f instanceof File);
+    const ok = files.length > 1 && canShareFiles(files);
+    UI.show('share-all-btn', ok);
+    if (ok) $('share-all-btn').textContent = 'Save / share all ' + files.length + ' files…';
+  }
+
+  // ── Shared plumbing ────────────────────────────────────────────
+
+  function wireSignal(sig) {
+    S.signal = sig;
+    const mine = () => S.signal === sig;
+    const forward = (msg) => { if (mine() && S.link) S.link.handle(msg); };
+    sig.on('offer', forward).on('answer', forward).on('ice', forward);
+    sig.on('peer-joined', (m) => { if (mine()) onPeerJoined(m); });
+    sig.on('peer-disconnected', () => { if (mine()) onPeerLeftServer(); });
+    sig.on('description', () => { if (mine()) fail(new QError('legacy')); });
+    sig.on('session-expired', (m) => { if (mine()) onSessionExpired(m); });
+    sig.on('error', (m) => { if (mine()) onServerError(m); });
+    sig.on('reconnecting', () => {
+      if (mine() && !isP2POpen() && ['waiting', 'connecting', 'joining'].indexOf(S.phase) !== -1) UI.conn('wait', 'Reconnecting…');
+    });
+    sig.on('resumed', (m) => {
+      if (!mine()) return;
+      if (S.phase === 'waiting') UI.conn('wait', 'Waiting for receiver');
+      if (S.phase === 'connecting' && !isP2POpen()) UI.conn('wait', 'Connecting…');
+      if (S.mode === 'send' && m.peer && ['waiting', 'connecting'].indexOf(S.phase) !== -1 && !isP2POpen()) onPeerJoined({ resumed: true });
+    });
+    sig.on('lost', () => { if (mine()) onServerLost(); });
+    return sig;
+  }
+
+  function ensureLink(role) {
+    if (S.link) return S.link;
+    S.link = new PeerLink({
+      role,
+      signal: S.signal,
+      onOpen: onChannelOpen,
+      onClose: onChannelClosed,
+      onRoute: (info) => UI.route(info),
+      onState: (st) => {
+        if (st === 'checking' && !isP2POpen()) UI.conn('wait', 'Connecting…');
+        if ((st === 'disconnected' || st === 'failed') && isP2POpen()) UI.conn('wait', 'Reconnecting…');
+      },
+      onFailed: (relay) => fail(new QError(relay ? 'p2p-relay-failed' : 'p2p-failed')),
+      onLegacy: () => fail(new QError('legacy')),
+    });
+    return S.link;
+  }
+
+  function onChannelOpen(dc, pc) {
+    clearTimeout(S.waitTimer);
+    if (S.chan) S.chan.close();
+    S.chunk = chunkSizeFor(pc);
+    setPhase('securing');
+    UI.conn('ok', 'Connected');
+    UI.status('Direct connection established — setting up end-to-end encryption…');
+    const chan = new SecureChannel({
+      dc,
+      role: S.mode === 'send' ? 'sender' : 'receiver',
+      secret: S.secret,
+      onReady: (info) => { if (S.chan === chan) onSecureReady(info, dc); },
+      onControl: (msg) => { if (S.chan === chan) onControl(msg); },
+      onData: (buf) => { if (S.chan === chan && S.inc) S.inc.onData(buf); },
+      onError: (err) => { if (S.chan === chan) fail(err); },
+    });
+    S.chan = chan;
+    chan.start();
+  }
+
+  function onSecureReady(info, dc) {
+    S.keyed = info.keyed;
+    S.sas = info.sas;
+    Log.info('secure', 'end-to-end encryption ready — ' + (info.keyed ? 'verified by the link secret' : 'manual code, security symbols ' + info.sas.join(' ')) + ' · ' + (S.chunk >> 10) + ' KiB frames · peer QSend ' + info.peerApp);
+    UI.enc(info.keyed ? 'Encrypted · verified' : 'Encrypted · compare symbols', true);
+    if (S.mode === 'send') {
+      UI.verify('send-verify', info, true);
+      S.out = new Outgoing(S.chan, dc, S.chunk);
+      if (info.keyed) {
+        S.localOk = true;
+        S.peerOk = true;
+        startSending();
+      } else {
+        setPhase('confirm');
+        UI.status('Compare the four symbols with the receiving device, then tap “Symbols match”.');
+      }
+    } else {
+      UI.verify('recv-verify', info, false);
+      S.inc = new Incoming(S.chan, receiverView());
+      if (info.keyed) {
+        S.accepted = true;
+        setPhase('ready');
+        UI.status('Secure connection ready — waiting for the sender’s files…');
+      } else {
+        setPhase('confirm');
+        UI.status('Compare the four symbols with the sending device, then tap “Symbols match”.');
+      }
+    }
+  }
+
+  function onControl(msg) {
+    if (!msg || typeof msg.t !== 'string') throw new QError('protocol');
+    if (msg.t === 'bye') {
+      onPeerBye();
+      return;
+    }
+    if (S.mode === 'send') {
+      if (msg.t === 'accept') {
+        S.peerOk = true;
+        if (S.phase === 'confirm' && S.localOk) {
+          UI.confirmed('send-verify', S.sas);
+          startSending();
+        }
+        return;
+      }
+      if (S.out) S.out.onControl(msg);
+      return;
+    }
+    if (msg.t === 'meta' && !S.accepted) throw new QError('protocol', null, 'files offered before the symbols were confirmed');
+    if (S.inc) S.inc.onControl(msg);
+  }
+
+  function onPeerBye() {
+    Log.info('session', 'the other device ended the session');
+    const mid = S.sending || S.phase === 'receiving';
+    endSession(mid ? 'The other device stopped the transfer.' : 'The other device closed the session.', mid ? 'warn' : '');
+  }
+
+  function onChannelClosed() {
+    if (!S.mode || ['ended', 'error', 'idle'].indexOf(S.phase) !== -1) return;
+    if (S.sending || ['receiving', 'securing'].indexOf(S.phase) !== -1) {
+      fail(new QError('closed'));
+      return;
+    }
+    endSession('The other device disconnected.', '');
+  }
+
+  function onPeerLeftServer() {
+    if (isP2POpen()) return;
+    if (S.mode === 'send' && S.phase === 'connecting') {
+      if (S.link) S.link.pause();
+      setPhase('waiting');
+      UI.conn('wait', 'Waiting for receiver');
+      UI.status('The receiving device went offline — waiting for it to come back…');
+    } else if (S.mode === 'recv' && S.phase === 'connecting') {
+      UI.status('The sending device went offline — waiting for it to come back…');
+    }
+  }
+
+  function onSessionExpired(m) {
+    if (isP2POpen() || ['idle', 'ended', 'error'].indexOf(S.phase) !== -1) {
+      if (isP2POpen()) Log.info('session', 'server session closed — the direct connection is not affected');
+      return;
+    }
+    fail(new QError(m && m.reason === 'closed' ? 'peer-abort' : 'expired'));
+  }
+
+  function onServerError(m) {
+    if (isP2POpen()) return;
+    if (['not-found', 'bad-token', 'busy', 'outdated'].indexOf(m.code) !== -1) fail(new QError('server', m.message));
+  }
+
+  function onServerLost() {
+    if (isP2POpen() || ['linked', 'received', 'ended', 'error', 'idle'].indexOf(S.phase) !== -1) {
+      Log.info('signal', 'server connection closed — not needed while the direct connection is up');
+      return;
+    }
+    fail(new QError('server', 'Lost the connection to the QSend server. Check your internet connection and start again.'));
+  }
+
+  function fail(err) {
+    const q = err instanceof QError ? err : new QError('unexpected', null, err && err.message);
+    if (S.phase === 'error') return;
+    Log.error('app', q.message, q.detail);
+    if (S.out) S.out.cancel();
+    if (S.signal) S.signal.close(true); // also ends the session for the other device
+    S.signal = null;
+    teardown();
+    setPhase('error');
+    UI.conn('bad', 'Disconnected');
+    UI.enc('Not connected', false);
+    UI.status('');
+    UI.banner('error', q.message, [{ label: 'Start over', primary: true, onClick: () => resetAll() }]);
+    Wake.off();
+  }
+
+  function endSession(text, kind) {
+    if (S.out) S.out.cancel();
+    teardown();
+    setPhase('ended');
+    UI.conn('idle', 'Session ended');
+    UI.enc('Session ended', false);
+    UI.status(text, kind || '');
+    Wake.off();
+  }
+
+  function teardown() {
+    clearTimeout(S.waitTimer);
+    if (S.chan) { S.chan.close(); S.chan = null; }
+    if (S.link) { S.link.close(); S.link = null; }
+    if (S.signal) { S.signal.close(false); S.signal = null; }
+    S.out = null;
+    S.inc = null;
+    S.sending = false;
+  }
+
+  async function resetAll() {
+    if (S.chan && S.chan.state === 'ready') {
+      try { await Promise.race([S.chan.sendControl({ t: 'bye' }), new Promise((r) => setTimeout(r, 300))]); } catch (e) { /* ignore */ }
+    }
+    if (S.signal) S.signal.close(true);
+    S.signal = null;
+    teardown();
+    S.received.forEach((f) => { try { URL.revokeObjectURL(f.url); } catch (e) { /* ignore */ } });
+    Object.assign(S, {
+      mode: null, files: [], received: [], code: null, secret: null, shareUrl: null,
+      keyed: false, sas: null, localOk: false, peerOk: false, accepted: false, pastedSecret: null,
+    });
+    ['send-batches', 'recv-batches'].forEach((id) => { $(id).textContent = ''; $(id).hidden = true; });
+    ['send-verify', 'recv-verify', 'share-all-btn'].forEach((id) => { $(id).hidden = true; });
+    $('code-input').value = '';
+    $('qr').textContent = '';
+    UI.clearBanner();
+    UI.status('');
+    UI.conn('idle', 'Ready');
+    UI.enc('Not connected', false);
+    Wake.off();
+    setPhase('idle');
+    Log.info('app', 'reset');
+  }
+
+  // ════════════════════════════════════════════════════════════════
+  // 10. BOOT
+  // ════════════════════════════════════════════════════════════════
+
+  function environmentProblem() {
+    if (!window.isSecureContext) return 'QSend must be opened over HTTPS (or on localhost). Browsers turn off encryption and peer-to-peer features on insecure pages.';
+    if (typeof RTCPeerConnection !== 'function' || !RTCPeerConnection.prototype.createDataChannel) {
+      return IOS
+        ? 'WebRTC is turned off in this browser. If Lockdown Mode is on, exclude this site: Settings → Privacy & Security → Lockdown Mode → Configure Web Browsing.'
+        : 'This browser does not support WebRTC data channels. Please use a current version of Chrome, Edge, Firefox, Brave or Safari.';
+    }
+    if (!subtle) return 'This browser does not provide the Web Crypto API needed for encryption.';
+    return null;
+  }
+
+  function parseLink(text) {
+    const s = String(text || '');
+    const i = s.indexOf('#');
+    if (i === -1) return null;
+    const params = new URLSearchParams(s.slice(i + 1));
+    const code = params.get('r');
+    if (!code || !/^\d{6}$/.test(code)) return null;
+    let secret = null;
+    const k = params.get('k');
+    if (k) {
+      try {
+        const b = unb64u(k);
+        if (b.length === 16) secret = b;
+      } catch (e) { secret = null; }
+    }
+    return { code, secret };
+  }
+
+  function openLinkFromHash() {
+    const link = parseLink(location.hash);
+    if (!link) return false;
+    // Keep the secret out of the address bar and the history.
+    history.replaceState(null, '', location.pathname + location.search);
+    if (S.mode) {
+      if (S.sending || S.phase === 'receiving') {
+        UI.banner('warn', 'Finish or stop the current transfer before opening another QSend link.');
+        return true;
+      }
+      resetAll().then(() => joinSession(link.code, link.secret));
+      return true;
+    }
+    joinSession(link.code, link.secret);
+    return true;
+  }
+
+  async function checkForUpdate() {
+    try {
+      const res = await fetch('version.json?t=' + Date.now(), { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!data || !data.version || data.version === VERSION) return;
+      Log.warn('boot', 'newer version ' + data.version + ' available (running ' + VERSION + ')');
+      let already = true;
+      try {
+        already = sessionStorage.getItem('qsend-reloaded') === data.version;
+        if (!already) sessionStorage.setItem('qsend-reloaded', data.version);
+      } catch (e) { already = true; }
+      if (!already && !S.mode) {
+        location.reload();
+        return;
+      }
+      UI.banner('info', 'A newer version of QSend is available.', [{ label: 'Reload', primary: true, onClick: () => location.reload() }]);
+    } catch (e) { /* offline */ }
+  }
+
+  function registerServiceWorker() {
+    if (!('serviceWorker' in navigator)) return;
+    navigator.serviceWorker.register('sw.js', { scope: './', updateViaCache: 'none' })
+      .then((reg) => { if (reg.update) reg.update().catch(() => {}); })
+      .catch((e) => Log.info('boot', 'service worker unavailable: ' + (e && e.message)));
+    // QSend 1.x cached its files forever; delete those caches.
+    if (window.caches && caches.keys) {
+      caches.keys().then((keys) => keys.forEach((k) => {
+        if (/^qsend-v\d/.test(k) || k === 'qsend-share-tmp') caches.delete(k);
+      })).catch(() => {});
+    }
+  }
+
+  async function takeSharedFiles() {
+    const params = new URLSearchParams(location.search);
+    if (!params.has('shared') || !window.caches) return;
+    history.replaceState(null, '', location.pathname + location.hash);
+    try {
+      const cache = await caches.open('qsend-share');
+      const keys = await cache.keys();
+      const files = [];
+      for (const req of keys) {
+        const res = await cache.match(req);
+        if (!res) continue;
+        const blob = await res.blob();
+        let name = 'shared-file';
+        try { name = decodeURIComponent(res.headers.get('x-name') || name); } catch (e) { /* keep default */ }
+        const modified = Number(res.headers.get('x-modified')) || Date.now();
+        files.push(new File([blob], name, { type: blob.type, lastModified: modified }));
+        await cache.delete(req);
+      }
+      if (files.length) addFiles(files);
+    } catch (e) {
+      Log.warn('boot', 'could not read shared files: ' + (e && e.message));
+    }
+  }
+
+  function bindEvents() {
+    const input = $('file-input');
+    input.addEventListener('change', () => {
+      addFiles(input.files);
+      input.value = '';
+    });
+
+    const zone = $('drop-zone');
+    ['dragenter', 'dragover'].forEach((ev) => zone.addEventListener(ev, (e) => { e.preventDefault(); zone.classList.add('over'); }));
+    ['dragleave', 'drop'].forEach((ev) => zone.addEventListener(ev, () => zone.classList.remove('over')));
+    document.addEventListener('dragover', (e) => e.preventDefault());
+    document.addEventListener('drop', (e) => {
+      e.preventDefault();
+      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) addFiles(e.dataTransfer.files);
+    });
+    document.addEventListener('paste', (e) => {
+      const files = e.clipboardData && e.clipboardData.files;
+      if (files && files.length && document.activeElement !== $('code-input')) addFiles(files);
+    });
+
+    $('create-btn').addEventListener('click', createSession);
+    $('start-btn').addEventListener('click', startTransferClicked);
+    $('send-more-btn').addEventListener('click', () => startSending());
+    $('accept-btn').addEventListener('click', acceptClicked);
+
+    $('copy-link-btn').addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      if (S.shareUrl) flash(btn, (await copyText(S.shareUrl)) ? 'Copied ✓' : 'Copy failed');
+    });
+    $('copy-code-btn').addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      if (S.code) flash(btn, (await copyText(S.code)) ? 'Copied ✓' : 'Copy failed');
+    });
+    $('share-link-btn').addEventListener('click', () => {
+      if (!S.shareUrl || !navigator.share) return;
+      navigator.share({ title: 'QSend', text: 'Open this link to receive my files (end-to-end encrypted):', url: S.shareUrl })
+        .catch((e) => { if (e && e.name !== 'AbortError') Log.warn('share', e.message); });
+    });
+
+    const codeInput = $('code-input');
+    codeInput.addEventListener('input', () => {
+      const link = parseLink(codeInput.value);
+      if (link) {
+        codeInput.value = link.code;
+        S.pastedSecret = link.secret;
+      } else {
+        const digits = codeInput.value.replace(/\D/g, '').slice(0, 6);
+        if (digits !== codeInput.value) codeInput.value = digits;
+        S.pastedSecret = null;
+      }
+      render();
+    });
+    codeInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && codeInput.value.length === 6) joinSession(codeInput.value, S.pastedSecret);
+    });
+    $('join-btn').addEventListener('click', () => joinSession(codeInput.value, S.pastedSecret));
+
+    $('share-all-btn').addEventListener('click', () => {
+      const files = S.received.map((f) => f.file).filter((f) => f instanceof File);
+      if (!files.length) return;
+      navigator.share({ files }).catch((e) => {
+        if (e && e.name !== 'AbortError') Log.warn('save', 'share failed: ' + e.message);
+      });
+    });
+    $('reset-btn').addEventListener('click', () => resetAll());
+    $('copy-log-btn').addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      const text = 'QSend ' + VERSION + ' · ' + navigator.userAgent + '\n' + Log.lines.join('\n');
+      flash(btn, (await copyText(text)) ? 'Copied ✓' : 'Copy failed');
+    });
+
+    window.addEventListener('hashchange', openLinkFromHash);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState !== 'visible') return;
+      if (Wake.want) Wake.on();
+      if (S.signal && !isP2POpen()) S.signal.nudge();
+    });
+    window.addEventListener('beforeunload', (e) => {
+      if (S.sending || S.phase === 'receiving') {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    });
+    window.addEventListener('error', (e) => Log.error('js', (e && e.message) || 'script error'));
+    window.addEventListener('unhandledrejection', (e) => {
+      const r = e && e.reason;
+      Log.warn('js', 'unhandled: ' + (r && r.message ? r.message : String(r)));
     });
   }
-}
 
-function togglePause(){
-  if(!state.dc||state.dc.readyState!=='open') return;
-  state.paused=!state.paused;
-  state.dc.send(JSON.stringify({type:state.paused?'pause':'resume'}));
-  const btn=document.getElementById('pause-btn');
-  if(btn) btn.textContent=state.paused?'▶ Resume':'⏸ Pause';
-}
+  /**
+   * QSend 1.x pages load "app.js" without a version. If such a page comes out of
+   * a browser cache while this file is new, the page and the script do not
+   * match: drop the 1.x service worker and load a fresh copy (once).
+   */
+  function outdatedPage() {
+    if (document.getElementById('app-version')) return false;
+    let tried = false;
+    try {
+      tried = sessionStorage.getItem('qsend-refresh') === VERSION;
+      sessionStorage.setItem('qsend-refresh', VERSION);
+    } catch (e) { tried = false; }
+    if (tried) return true;
+    const go = () => location.replace(location.pathname + '?fresh=' + Date.now() + location.hash);
+    const sw = navigator.serviceWorker;
+    if (!sw || !sw.getRegistrations) { go(); return true; }
+    sw.getRegistrations()
+      .then((regs) => Promise.all(regs.map((r) => r.unregister())))
+      .then(() => (window.caches ? caches.keys().then((keys) => Promise.all(keys.filter((k) => /^qsend-v\d/.test(k)).map((k) => caches.delete(k)))) : null))
+      .catch(() => {})
+      .then(go);
+    return true;
+  }
 
-async function init(){
-  if('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
-  initDrop(); initCodeInput();
+  function boot() {
+    if (outdatedPage()) return;
+    if (/[?&]fresh=\d+/.test(location.search)) {
+      history.replaceState(null, '', location.pathname + location.search.replace(/([?&])fresh=\d+&?/, '$1').replace(/[?&]$/, '') + location.hash);
+    }
+    UI.init();
+    bindEvents();
+    Log.info('boot', 'QSend ' + VERSION + ' · ' + navigator.userAgent);
+    Log.info('boot', 'signaling server ' + SIGNAL_URL);
+    setPhase('idle');
+    UI.conn('idle', 'Ready');
 
-  document.getElementById('file-input')?.addEventListener('change',e=>{
-    const files=Array.from(e.target.files||[]);
-    if(files.length){ files.forEach(enqueueFile); showFileSelected(files[0]); }
-    e.target.value='';
-  });
+    const problem = environmentProblem();
+    if (problem) {
+      UI.banner('error', problem);
+      $('create-btn').disabled = true;
+      $('join-btn').disabled = true;
+      $('file-input').disabled = true;
+      Log.error('boot', problem);
+      return;
+    }
 
-  document.getElementById('send-btn')?.addEventListener('click',async()=>{
-    if(!state.file&&!fileQueue.length){ UI.status('Select a file first.','error'); return; }
-    const btn=document.getElementById('send-btn');
-    btn.disabled=true; btn.textContent='Connecting…';
-    try{ await initSend(); }
-    catch(e){ UI.status(`Connection failed: ${e.message}`,'error'); btn.disabled=false; btn.textContent='Send File'; }
-  });
+    registerServiceWorker();
+    checkForUpdate();
+    getIceConfig();
+    takeSharedFiles();
 
-  document.getElementById('receive-btn')?.addEventListener('click',async()=>{
-    const input=document.getElementById('receive-code-input');
-    const code=(input?.value||'').replace(/\D/g,'');
-    if(!/^\d{6}$/.test(code)){ UI.status('Enter a valid 6-digit code.','error'); input?.focus(); return; }
-    const btn=document.getElementById('receive-btn');
-    btn.disabled=true; btn.textContent='Connecting…';
-    try{ await initReceive(code); }
-    catch(e){ UI.status(`Connection failed: ${e.message}`,'error'); btn.disabled=false; btn.textContent='Connect'; }
-  });
+    if (!openLinkFromHash()) {
+      const legacy = new URLSearchParams(location.search).get('receive');
+      if (legacy && /^\d{6}$/.test(legacy)) {
+        $('code-input').value = legacy;
+        render();
+      }
+    }
+  }
 
-  document.getElementById('copy-code-btn')?.addEventListener('click',async()=>{
-    if(!state.sessionCode) return;
-    try{
-      await navigator.clipboard.writeText(state.sessionCode);
-      const btn=document.getElementById('copy-code-btn');
-      btn.textContent='Copied!'; setTimeout(()=>{btn.textContent='Copy';},1500);
-    }catch{ UI.status('Copy failed — copy manually.','error'); }
-  });
+  // Small hook for automated tests and remote debugging.
+  window.__qsend = {
+    version: VERSION,
+    state: () => ({ mode: S.mode, phase: S.phase, code: S.code, keyed: S.keyed, sas: S.sas, chunk: S.chunk, p2p: isP2POpen(), queued: S.files.length, received: S.received.length }),
+    log: () => Log.lines.slice(),
+    debug: {
+      shareUrl: () => S.shareUrl,
+      dropSignal() {
+        if (S.signal && S.signal.ws) S.signal.ws.close(4999, 'test');
+      },
+    },
+  };
 
-  document.getElementById('copy-link-btn')?.addEventListener('click',async()=>{
-    if(!state.sessionCode) return;
-    const url=`${location.origin}${location.pathname}?receive=${state.sessionCode}`;
-    try{
-      await navigator.clipboard.writeText(url);
-      const btn=document.getElementById('copy-link-btn');
-      btn.textContent='Link Copied!'; setTimeout(()=>{btn.textContent='Copy Link';},1500);
-    }catch{ UI.status('Could not copy link.','error'); }
-  });
-
-  document.getElementById('pause-btn')?.addEventListener('click',togglePause);
-  document.getElementById('reset-btn')?.addEventListener('click',()=>{ state.reset(); location.href=location.pathname; });
-}
-
-document.addEventListener('DOMContentLoaded', init);
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
+  else boot();
+})();
