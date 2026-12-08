@@ -3,10 +3,12 @@
   "private": true,
   "description": "End-to-end tests: two browsers transfer real files through QSend",
   "scripts": {
-    "test": "node e2e.js"
+    "test": "node e2e.js",
+    "test:safari": "node safari.js"
   },
   "devDependencies": {
     "playwright": "^1.49.0",
+    "selenium-webdriver": "^4.27.0",
     "ws": "^8.18.0"
   }
 }

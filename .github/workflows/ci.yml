@@ -14,8 +14,8 @@ jobs:
     name: Static checks
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
       - name: Syntax, JSON and version consistency
@@ -31,14 +31,15 @@ jobs:
       matrix:
         include:
           - { os: ubuntu-latest, sender: chromium, receiver: chromium, browsers: chromium }
-          # Safari's engine (WebKit) in both directions, plus an emulated iPhone receiver
-          - { os: macos-latest, sender: webkit, receiver: chromium, browsers: chromium webkit }
-          - { os: macos-latest, sender: chromium, receiver: webkit, browsers: chromium webkit }
-          - { os: macos-latest, sender: webkit, receiver: firefox, browsers: chromium firefox webkit }
           - { os: ubuntu-latest, sender: firefox, receiver: chromium, browsers: chromium firefox }
+          - { os: ubuntu-latest, sender: chromium, receiver: firefox, browsers: chromium firefox }
+          # Playwright's WebKit build (Safari's engine). If that build has no WebRTC
+          # the transfer scenarios are skipped with a warning; the "safari" job
+          # below covers the real Safari.
+          - { os: macos-latest, sender: webkit, receiver: chromium, browsers: chromium webkit }
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
       - name: Install dependencies
@@ -54,3 +55,26 @@ jobs:
           SENDER: ${{ matrix.sender }}
           RECEIVER: ${{ matrix.receiver }}
         run: npm test
+
+  safari:
+    name: Transfer real Safari ⇄ Chrome
+    needs: check
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: Install dependencies
+        run: |
+          npm install --prefix server --omit=dev --no-audit --no-fund
+          npm install --prefix tests --no-audit --no-fund
+      - name: Install Chromium
+        working-directory: tests
+        run: npx playwright install chromium
+      - name: Enable Safari automation
+        run: sudo safaridriver --enable
+      - name: Transfer real files between Safari and Chromium
+        working-directory: tests
+        run: npm run test:safari

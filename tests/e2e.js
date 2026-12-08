@@ -38,6 +38,15 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'qsend-e2e-'));
 let failures = 0;
 
 function log(...a) { console.log(...a); }
+
+/** GitHub Actions annotation (readable through the public API, unlike job logs). */
+function annotate(level, title, message) {
+  if (process.env.GITHUB_ACTIONS !== 'true') return;
+  const esc = (t) => String(t).replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
+  console.log(`::${level} title=${esc(title).replace(/[:,]/g, ' ')}::${esc(message).slice(0, 60000)}`);
+}
+
+let activePeers = []; // peers of the running scenario, for diagnostics when it fails
 /** page.evaluate with a time limit (it waits forever while a navigation is pending). */
 function ev(page, fn, ms) {
   return Promise.race([page.evaluate(fn).catch(() => null), new Promise((r) => setTimeout(() => r(null), ms || 2000))]);
@@ -79,6 +88,7 @@ async function peer(role, name, contextOptions) {
   });
   page.on('pageerror', (e) => p.errors.push('pageerror: ' + e.message));
   page.on('download', (d) => p.downloads.push(d));
+  activePeers.push(p);
   return p;
 }
 
@@ -416,15 +426,56 @@ const scenarios = {
   const names = ONLY.length ? ONLY : Object.keys(scenarios);
   const ver = (n) => n + ' ' + browsers[n].version();
   log(`QSend e2e · ${ver(SENDER)} → ${ver(RECEIVER)} · page ${pageUrl}${SIGNAL ? ' · signaling ' + SIGNAL : ''}`);
+
+  // What each browser build supports (Playwright's WebKit is not Safari).
+  const caps = {};
+  for (const [bn, b] of Object.entries(browsers)) {
+    const ctx = await b.newContext();
+    const pg = await ctx.newPage();
+    await pg.goto(pageUrl);
+    caps[bn] = await pg.evaluate(() => ({
+      rtc: typeof RTCPeerConnection,
+      dataChannel: typeof RTCPeerConnection === 'function' && typeof RTCPeerConnection.prototype.createDataChannel,
+      secure: window.isSecureContext,
+      subtle: !!(window.crypto && crypto.subtle),
+      ua: navigator.userAgent,
+      banner: document.getElementById('banner').hidden ? null : document.getElementById('banner-text').textContent,
+    }));
+    await ctx.close();
+  }
+  log('  capabilities ' + JSON.stringify(caps));
+  annotate('notice', 'Browser capabilities', JSON.stringify(caps, null, 1));
+  const missing = [SENDER, RECEIVER].filter((bn) => caps[bn].rtc !== 'function');
+  if (missing.length) {
+    const msg = `${missing.join(' and ')} in this test environment has no WebRTC (RTCPeerConnection is ${caps[missing[0]].rtc}), so transfers cannot be tested with it here. This is a limitation of the test browser build, not of QSend.`;
+    log('  ! ' + msg);
+    annotate('warning', 'WebRTC unavailable in test browser', msg);
+  }
+
   for (const name of names) {
     const t = Date.now();
+    activePeers = [];
+    if (missing.length && ['link', 'manual', 'more', 'resume', 'bye', 'iphone'].indexOf(name) !== -1) {
+      log(`  - ${name} skipped (no WebRTC in ${missing.join(', ')})`);
+      continue;
+    }
     try {
       await scenarios[name]();
       log(`  ✓ ${name} (${Date.now() - t} ms)`);
     } catch (e) {
       failures++;
       log(`  ✗ ${name}: ${e.message}`);
+      let details = `${SENDER} → ${RECEIVER}: ${e.message}`;
+      for (const p of activePeers) {
+        const lines = await ev(p.page, () => (window.__qsend ? window.__qsend.log().slice(-40) : ['(app not loaded)']), 3000);
+        const st = await ev(p.page, () => (window.__qsend ? window.__qsend.state() : null), 3000);
+        details += `\n\n── ${p.name} · state ${JSON.stringify(st)}\n` + (lines || ['(page not responding)']).join('\n');
+        if (p.errors.length) details += '\nconsole errors:\n' + p.errors.slice(-10).join('\n');
+      }
+      log(details.split('\n').map((l) => '      ' + l).join('\n'));
+      annotate('error', `${name} failed (${SENDER} to ${RECEIVER})`, details);
     }
+    for (const p of activePeers) await p.ctx.close().catch(() => {});
   }
   for (const b of Object.values(browsers)) await b.close();
   if (server) server.kill();
