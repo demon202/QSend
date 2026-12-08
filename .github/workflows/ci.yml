@@ -33,10 +33,11 @@ jobs:
           - { os: ubuntu-latest, sender: chromium, receiver: chromium, browsers: chromium }
           - { os: ubuntu-latest, sender: firefox, receiver: chromium, browsers: chromium firefox }
           - { os: ubuntu-latest, sender: chromium, receiver: firefox, browsers: chromium firefox }
-          # Playwright's WebKit build (Safari's engine). If that build has no WebRTC
-          # the transfer scenarios are skipped with a warning; the "safari" job
-          # below covers the real Safari.
-          - { os: macos-latest, sender: webkit, receiver: chromium, browsers: chromium webkit }
+          # Playwright's WebKit build (Safari's engine). In CI its WebRTC stack has
+          # not gathered any ICE candidates so far, so this job is informational;
+          # the "safari" job below tests the real Safari and is the one that counts.
+          - { os: macos-latest, sender: webkit, receiver: chromium, browsers: chromium webkit, experimental: true }
+    continue-on-error: ${{ matrix.experimental == true }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5

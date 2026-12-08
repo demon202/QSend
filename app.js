@@ -18,7 +18,7 @@
   // 1. CONFIG
   // ════════════════════════════════════════════════════════════════
 
-  const VERSION = '2.0.0';
+  const VERSION = '2.0.1';
   const PROTO = 2; // wire protocol: both devices must speak the same one
 
   // Production signaling server (Cloudflare Worker in server/).
@@ -526,6 +526,7 @@
       this.localReady = false;
       this.localQueue = [];
       this.remoteQueue = [];
+      this.diag = null;
       this.timer = null;
       this.graceTimer = null;
       this.restarting = false;
@@ -600,12 +601,13 @@
       this.localReady = false;
       this.localQueue = [];
       this.remoteQueue = [];
+      this.diag = { local: { host: 0, srflx: 0, prflx: 0, relay: 0 }, remote: 0, remoteSkipped: 0, errors: 0 };
     }
 
     createPc(nid, cfg) {
       const pc = new RTCPeerConnection({ iceServers: cfg.iceServers });
       this.pc = pc;
-      const counts = { host: 0, srflx: 0, prflx: 0, relay: 0 };
+      const counts = this.diag.local;
       pc.onicecandidate = (e) => {
         if (this.nid !== nid) return;
         const c = e.candidate;
@@ -625,7 +627,11 @@
         else this.localQueue.push(msg);
       };
       pc.onicecandidateerror = (e) => {
+        this.diag.errors++;
         if (e && e.errorCode && e.errorCode !== 701) Log.info('p2p', 'ICE server ' + (e.url || '') + ' error ' + e.errorCode + ' ' + (e.errorText || ''));
+      };
+      pc.onicegatheringstatechange = () => {
+        if (this.pc === pc) Log.info('p2p', 'candidate gathering: ' + pc.iceGatheringState);
       };
       pc.oniceconnectionstatechange = () => this.onIceState(pc, nid);
       pc.onconnectionstatechange = () => {
@@ -684,6 +690,7 @@
 
     async onIce(msg) {
       if (msg.failed && this.role === 'receiver') {
+        await this.describe('the sender gave up');
         this.fail();
         return;
       }
@@ -698,7 +705,9 @@
       }
       try {
         await this.pc.addIceCandidate(msg.candidate);
+        this.diag.remote++;
       } catch (e) {
+        this.diag.remoteSkipped++;
         Log.info('p2p', 'skipped a remote candidate', e && e.message);
       }
     }
@@ -707,7 +716,13 @@
       const q = this.remoteQueue;
       this.remoteQueue = [];
       for (const c of q) {
-        try { await this.pc.addIceCandidate(c); } catch (e) { Log.info('p2p', 'skipped a remote candidate', e && e.message); }
+        try {
+          await this.pc.addIceCandidate(c);
+          this.diag.remote++;
+        } catch (e) {
+          this.diag.remoteSkipped++;
+          Log.info('p2p', 'skipped a remote candidate', e && e.message);
+        }
       }
     }
 
@@ -776,14 +791,38 @@
       clearTimeout(this.timer);
       if (this.role !== 'sender') return;
       this.timer = setTimeout(() => {
-        if (this.nid === nid && !this.isOpen() && !this.paused) this.start('timed out');
+        if (this.nid !== nid || this.isOpen() || this.paused) return;
+        this.describe('attempt timed out').then(() => {
+          if (this.nid === nid && !this.isOpen() && !this.paused) this.start('timed out');
+        });
       }, ms || T.P2P_ATTEMPT);
+    }
+
+    /** One log line saying where a connection attempt got stuck (for "Copy log" reports). */
+    async describe(why) {
+      const pc = this.pc;
+      const d = this.diag;
+      if (!pc || !d) return;
+      const fmt = (o) => Object.keys(o).filter((k) => o[k]).map((k) => k + ' ' + o[k]).join(', ') || 'none';
+      let pairs = '';
+      try {
+        const stats = await Promise.race([pc.getStats(), new Promise((r) => setTimeout(() => r(null), 1500))]);
+        if (stats) {
+          const byState = {};
+          stats.forEach((r) => { if (r.type === 'candidate-pair') byState[r.state || '?'] = (byState[r.state || '?'] || 0) + 1; });
+          pairs = ', candidate pairs: ' + fmt(byState);
+        }
+      } catch (e) { /* stats are best-effort */ }
+      Log.warn('p2p', why + ' — signaling ' + pc.signalingState + ', gathering ' + pc.iceGatheringState +
+        ', ICE ' + pc.iceConnectionState + ', local candidates: ' + fmt(d.local) +
+        ', remote candidates: ' + d.remote + (d.remoteSkipped ? ' (+' + d.remoteSkipped + ' unusable)' : '') +
+        (d.errors ? ', ICE server errors: ' + d.errors : '') + pairs);
     }
 
     fail() {
       if (this.closed) return;
       clearTimeout(this.timer);
-      Log.error('p2p', 'giving up: no working network path between the devices');
+      Log.error('p2p', 'giving up: no working network path between the devices' + (this.relay ? '' : ' (no TURN relay configured)'));
       if (this.role === 'sender') this.signal.send({ type: 'ice', nid: this.nid, failed: true });
       this.teardownPc();
       if (this.cb.onFailed) this.cb.onFailed(this.relay);

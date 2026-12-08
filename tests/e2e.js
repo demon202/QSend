@@ -32,6 +32,7 @@ const SENDER = process.env.SENDER || 'chromium';
 const RECEIVER = process.env.RECEIVER || 'chromium';
 const browsers = {}; // name → launched browser
 const TIMEOUT = 120000;
+const APP_VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, 'version.json'), 'utf8')).version;
 
 const pageUrl = BASE + (SIGNAL ? '?signal=' + encodeURIComponent(SIGNAL) : '');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'qsend-e2e-'));
@@ -337,7 +338,7 @@ const scenarios = {
     const end = Date.now() + 20000;
     while (Date.now() < end) {
       version = await ev(page, () => (window.__qsend ? window.__qsend.version : null));
-      if (version === '2.0.0') break;
+      if (version === APP_VERSION) break;
       await new Promise((r) => setTimeout(r, 300));
     }
     await new Promise((r) => setTimeout(r, 3000)); // let the new worker settle, then look again
@@ -348,8 +349,8 @@ const scenarios = {
     await ctx.close();
     server.close();
     if (server.closeAllConnections) server.closeAllConnections();
-    if (version !== '2.0.0') throw new Error('old service worker still serving the old app (version ' + version + ')');
-    if (cacheNames.indexOf('qsend-v1') !== -1 || cacheNames.indexOf('qsend-shell-2.0.0') === -1) throw new Error('unexpected caches: ' + cacheNames.join(', '));
+    if (version !== APP_VERSION) throw new Error('old service worker still serving the old app (version ' + version + ')');
+    if (cacheNames.indexOf('qsend-v1') !== -1 || cacheNames.indexOf('qsend-shell-' + APP_VERSION) === -1) throw new Error('unexpected caches: ' + cacheNames.join(', '));
     log('    upgraded after a single visit; caches now: ' + cacheNames.join(', '));
   },
 
@@ -378,7 +379,7 @@ const scenarios = {
     await page.goto(`http://localhost:${port}/#r=123456&k=AAAAAAAAAAAAAAAAAAAAAA`, { waitUntil: 'commit' });
     let version = null;
     const end = Date.now() + 15000;
-    while (Date.now() < end && version !== '2.0.0') {
+    while (Date.now() < end && version !== APP_VERSION) {
       await new Promise((r) => setTimeout(r, 300));
       version = await ev(page, () => (window.__qsend && document.getElementById('app-version') ? window.__qsend.version : null));
     }
@@ -387,7 +388,7 @@ const scenarios = {
     await ctx.close();
     server.close();
     if (server.closeAllConnections) server.closeAllConnections();
-    if (version !== '2.0.0') throw new Error('stale page was not replaced');
+    if (version !== APP_VERSION) throw new Error('stale page was not replaced');
     if (/fresh=|#/.test(url)) throw new Error('URL not cleaned up: ' + url);
     log('    recovered to ' + url);
   },

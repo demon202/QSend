@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.1
+* The connection log now records ICE gathering progress and, when a connection attempt times out, a one-line summary of where it got stuck (local and remote candidates, candidate-pair states, ICE server errors). Tap **Copy log** on both devices when reporting a connection problem.
+* CI: real Safari (via safaridriver) ⇄ Chromium transfers; failure details are published as annotations.
+
 ## 2.0.0 — rebuilt
 
 QSend 1.x worked between some browser pairs and failed between others (Safari on iPhone as sender, Edge "connected but nothing transfers", Safari "WebSocket error"). 2.0 is a rewrite of the app, the service worker and the signaling server. These were the causes, and what replaced them.
