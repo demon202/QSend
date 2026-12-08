@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.0.2
+* **Fix: Chrome, Edge and Brave could not reach the signaling server on some computers** ("Could not reach the QSend server", while Firefox worked). Two changes:
+  * The page no longer contacts the signaling server before opening its WebSocket; the relay settings now arrive with the server's first reply.
+  * If a WebSocket still cannot be opened — antivirus web shields, proxies and some network setups break WebSockets — the app switches to plain HTTPS requests to the same server (long polling) and remembers that on the device. The other device can stay on its WebSocket; the server bridges both.
+* Messages that arrive while a device's connection is down are kept for it and delivered when it comes back.
+* The signaling server must be redeployed (`npx wrangler deploy` in `server/`) for the HTTPS fallback.
+
 ## 2.0.1
 * The connection log now records ICE gathering progress and, when a connection attempt times out, a one-line summary of where it got stuck (local and remote candidates, candidate-pair states, ICE server errors). Tap **Copy log** on both devices when reporting a connection problem.
 * CI: real Safari (via safaridriver) ⇄ Chromium transfers; failure details are published as annotations.

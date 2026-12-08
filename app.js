@@ -18,7 +18,7 @@
   // 1. CONFIG
   // ════════════════════════════════════════════════════════════════
 
-  const VERSION = '2.0.1';
+  const VERSION = '2.0.2';
   const PROTO = 2; // wire protocol: both devices must speak the same one
 
   // Production signaling server (Cloudflare Worker in server/).
@@ -29,7 +29,7 @@
 
   const T = {
     ICE_FETCH: 4000,          // ms to wait for /ice before using public STUN
-    SIGNAL_OPEN: 12000,       // ms to open the WebSocket
+    SIGNAL_OPEN: 8000,        // ms to open the WebSocket before trying HTTPS
     PING: 25000,              // keep-alive for mobile NATs
     RESUME_TRIES: 7,          // reconnect attempts after the server connection drops
     P2P_ATTEMPT: 20000,       // ms per connection attempt
@@ -64,15 +64,13 @@
     return override || (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/';
   })();
 
-  const ICE_URL = (function () {
+  // Base URL of the server's HTTPS endpoints (fallback transport).
+  const HTTP_BASE = (function () {
     try {
       const u = new URL(SIGNAL_URL);
-      u.protocol = u.protocol === 'wss:' ? 'https:' : 'http:';
-      u.pathname = '/ice';
-      u.search = '';
-      return u.href;
+      return (u.protocol === 'wss:' ? 'https:' : 'http:') + '//' + u.host;
     } catch (e) {
-      return null;
+      return '';
     }
   })();
 
@@ -248,41 +246,56 @@
   // 4. SIGNALING — WebSocket to the server, with automatic resume
   // ════════════════════════════════════════════════════════════════
 
-  let iceConfigPromise = null;
+  // ICE servers arrive with the server's created/joined reply. The page makes
+  // no other request to the signaling host before its WebSocket: on some
+  // setups Chromium-based browsers then fail to open the WebSocket at all.
+  let iceConfig = null;
 
-  function getIceConfig() {
-    if (iceConfigPromise && Date.now() - iceConfigPromise.at < 3 * 3600 * 1000) return iceConfigPromise;
-    const p = (async function () {
-      if (ICE_URL) {
-        const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
-        const timer = setTimeout(() => ctrl && ctrl.abort(), T.ICE_FETCH);
-        try {
-          const res = await fetch(ICE_URL, { cache: 'no-store', credentials: 'omit', signal: ctrl ? ctrl.signal : undefined });
-          const type = res.headers.get('content-type') || '';
-          if (res.ok && type.indexOf('json') !== -1) {
-            const data = await res.json();
-            if (data && Array.isArray(data.iceServers) && data.iceServers.length) {
-              Log.info('ice', 'network config loaded — TURN relay ' + (data.relay ? 'available' : 'not configured'));
-              return { iceServers: data.iceServers, relay: !!data.relay };
-            }
-          }
-          Log.info('ice', 'server has no ICE config, using public STUN');
-        } catch (e) {
-          Log.info('ice', 'ICE config unavailable, using public STUN');
-        } finally {
-          clearTimeout(timer);
-        }
-      }
-      return { iceServers: DEFAULT_ICE, relay: false };
-    })();
-    p.at = Date.now();
-    iceConfigPromise = p;
-    return p;
+  function setIceConfig(ice) {
+    if (!ice || !Array.isArray(ice.iceServers) || !ice.iceServers.length) return;
+    iceConfig = { iceServers: ice.iceServers, relay: !!ice.relay };
+    Log.info('ice', 'network config from server — TURN relay ' + (ice.relay ? 'available' : 'not configured'));
   }
 
+  function getIceConfig() {
+    return Promise.resolve(iceConfig || { iceServers: DEFAULT_ICE, relay: false });
+  }
+
+  const TRANSPORT_KEY = 'qsend-transport';
+  const FATAL_CODES = ['not-found', 'bad-token', 'busy', 'outdated', 'origin', 'bad-code', 'bad-request'];
+
+  /** 'http' when WebSockets recently failed on this device; ?transport= works on localhost for testing. */
+  function preferredTransport() {
+    if (LOCAL) {
+      const forced = new URLSearchParams(location.search).get('transport');
+      if (forced === 'http' || forced === 'ws') return forced;
+    }
+    try {
+      const saved = JSON.parse(localStorage.getItem(TRANSPORT_KEY) || 'null');
+      if (saved && saved.t === 'http' && Date.now() - saved.at < 7 * 24 * 3600 * 1000) return 'http';
+    } catch (e) { /* storage unavailable */ }
+    return 'ws';
+  }
+
+  function rememberTransport(t) {
+    try {
+      if (t === 'http') localStorage.setItem(TRANSPORT_KEY, JSON.stringify({ t, at: Date.now() }));
+      else localStorage.removeItem(TRANSPORT_KEY);
+    } catch (e) { /* storage unavailable */ }
+  }
+
+  /**
+   * Connection to the signaling server. Uses a WebSocket when it can and
+   * falls back to plain HTTPS requests (long polling) when a WebSocket cannot
+   * be opened — e.g. an antivirus web shield or proxy that breaks WebSockets.
+   * Both sides of a session may use different transports.
+   */
   class Signal {
     constructor(url) {
       this.url = url;
+      this.transport = preferredTransport();
+      this.wsOpened = false;
+      this.wsFailures = 0;
       this.ws = null;
       this.role = null;
       this.code = null;
@@ -296,6 +309,14 @@
       this.pingTimer = null;
       this.waiter = null;
       this.handlers = {};
+      // HTTPS transport
+      this.lastSeq = 0;
+      this.polling = false;
+      this.pollCtrl = null;
+      this.wakePoll = null;
+      this.outbox = [];
+      this.flushing = false;
+      this.flushTimer = null;
     }
 
     on(type, fn) {
@@ -315,9 +336,16 @@
       this.code = code || null;
       return new Promise((resolve, reject) => {
         this.waiter = { resolve, reject };
-        this.open(false);
+        if (this.transport === 'http') {
+          Log.info('signal', 'using HTTPS requests (WebSockets failed on this device before)');
+          this.httpStart();
+        } else {
+          this.open(false);
+        }
       });
     }
+
+    // ── WebSocket transport ────────────────────────────────────────
 
     open(resuming) {
       const u = new URL(this.url);
@@ -329,7 +357,7 @@
       try {
         ws = new WebSocket(u.toString());
       } catch (e) {
-        this.failWaiter(new QError('server', 'Could not connect to the QSend server.'));
+        this.switchToHttp('the WebSocket could not be created');
         return;
       }
       this.ws = ws;
@@ -341,6 +369,10 @@
       }, T.SIGNAL_OPEN);
       ws.onopen = () => {
         clearTimeout(openTimer);
+        ws.qsendOpened = true;
+        this.wsOpened = true;
+        this.wsFailures = 0;
+        rememberTransport('ws');
         Log.info('signal', resuming ? 'reconnected to server, resuming session' : 'connected to server');
         if (!resuming) {
           if (this.role === 'send') this.raw({ type: 'create', v: PROTO, app: VERSION });
@@ -356,22 +388,84 @@
       };
     }
 
+    onClose(ws, e) {
+      if (ws !== this.ws) return;
+      this.ws = null;
+      this.ready = false;
+      this.stopPing();
+      Log.info('signal', 'server connection closed (' + e.code + (e.reason ? ' ' + e.reason : '') + ')');
+      if (this.closed) return;
+      if (!ws.qsendOpened && !this.fatal) {
+        // The WebSocket never got through. First connection: go straight to
+        // HTTPS. Reconnects: give the WebSocket one more chance first.
+        this.wsFailures++;
+        if (!this.wsOpened || this.wsFailures >= 2) {
+          this.switchToHttp('the WebSocket connection could not be opened');
+          return;
+        }
+      }
+      if (this.waiter) {
+        this.failWaiter(new QError('server', 'Could not reach the QSend server. Check your internet connection and try again.'));
+        return;
+      }
+      if (this.fatal) return;
+      if (!this.token) {
+        this.emit('lost', { resumable: false });
+        return;
+      }
+      this.scheduleResume();
+    }
+
+    scheduleResume() {
+      if (this.closed || this.retryTimer || this.ws) return;
+      if (this.retries >= T.RESUME_TRIES) {
+        this.emit('lost', { resumable: true });
+        return;
+      }
+      const delay = Math.min(8000, 400 * Math.pow(2, this.retries++));
+      this.emit('reconnecting', { attempt: this.retries });
+      this.retryTimer = setTimeout(() => {
+        this.retryTimer = null;
+        if (!this.closed && !this.ws && this.transport === 'ws') this.open(true);
+      }, delay);
+    }
+
+    switchToHttp(reason) {
+      if (this.closed || this.transport === 'http') return;
+      Log.warn('signal', reason + ' — continuing over HTTPS requests');
+      this.transport = 'http';
+      rememberTransport('http');
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+      this.stopPing();
+      this.outbox = this.queue.concat(this.outbox);
+      this.queue = [];
+      if (this.waiter || !this.token) this.httpStart();
+      else this.pollLoop(true);
+    }
+
     onMessage(data) {
       if (data === 'pong') return;
       let msg;
       try { msg = JSON.parse(data); } catch (e) { return; }
+      this.dispatch(msg);
+    }
+
+    dispatch(msg) {
       if (!msg || typeof msg.type !== 'string') return;
       switch (msg.type) {
         case 'created':
           if (this.ready && this.code === msg.code) return;
           this.code = msg.code;
           this.token = msg.token || null;
+          setIceConfig(msg.ice);
           this.markReady();
           Log.info('signal', 'session ' + msg.code + ' created' + (this.token ? '' : ' (server without reconnect support)'));
           this.settleWaiter(msg);
           return;
         case 'joined':
           this.token = msg.token || this.token;
+          setIceConfig(msg.ice);
           this.markReady();
           Log.info('signal', 'joined session ' + this.code);
           this.settleWaiter(msg);
@@ -383,7 +477,7 @@
           return;
         case 'error':
           Log.warn('signal', 'server: ' + msg.message);
-          if (msg.code && ['not-found', 'bad-token', 'busy', 'outdated', 'origin', 'bad-code', 'bad-request'].indexOf(msg.code) !== -1) this.fatal = true;
+          if (msg.code && FATAL_CODES.indexOf(msg.code) !== -1) this.fatal = true;
           if (this.waiter) {
             this.failWaiter(new QError('server', msg.message));
             return;
@@ -418,42 +512,15 @@
       if (w) w.reject(err);
     }
 
-    onClose(ws, e) {
-      if (ws !== this.ws) return;
-      this.ws = null;
-      this.ready = false;
-      this.stopPing();
-      Log.info('signal', 'server connection closed (' + e.code + (e.reason ? ' ' + e.reason : '') + ')');
-      if (this.closed) return;
-      if (this.waiter) {
-        this.failWaiter(new QError('server', 'Could not reach the QSend server. Check your internet connection and try again.'));
-        return;
-      }
-      if (this.fatal) return;
-      if (!this.token) {
-        this.emit('lost', { resumable: false });
-        return;
-      }
-      this.scheduleResume();
-    }
-
-    scheduleResume() {
-      if (this.closed || this.retryTimer || this.ws) return;
-      if (this.retries >= T.RESUME_TRIES) {
-        this.emit('lost', { resumable: true });
-        return;
-      }
-      const delay = Math.min(8000, 400 * Math.pow(2, this.retries++));
-      this.emit('reconnecting', { attempt: this.retries });
-      this.retryTimer = setTimeout(() => {
-        this.retryTimer = null;
-        if (!this.closed && !this.ws) this.open(true);
-      }, delay);
-    }
-
-    /** Mobile browsers kill sockets in the background: reconnect as soon as the page is visible. */
+    /** Mobile browsers kill connections in the background: reconnect as soon as the page is visible. */
     nudge() {
-      if (this.closed || this.fatal || !this.token || this.ws) return;
+      if (this.closed || this.fatal || !this.token) return;
+      if (this.transport === 'http') {
+        if (this.wakePoll) this.wakePoll();
+        else if (!this.polling) this.pollLoop(true);
+        return;
+      }
+      if (this.ws) return;
       clearTimeout(this.retryTimer);
       this.retryTimer = null;
       this.retries = 0;
@@ -461,6 +528,12 @@
     }
 
     send(obj) {
+      if (this.transport === 'http') {
+        if (this.closed) return false;
+        this.outbox.push(obj);
+        this.scheduleFlush();
+        return true;
+      }
       if (this.ws && this.ws.readyState === WebSocket.OPEN && this.ready) {
         this.raw(obj);
         return true;
@@ -474,6 +547,10 @@
     }
 
     flush() {
+      if (this.transport === 'http') {
+        this.scheduleFlush();
+        return;
+      }
       const q = this.queue;
       this.queue = [];
       for (const m of q) this.send(m);
@@ -493,11 +570,156 @@
       this.pingTimer = null;
     }
 
+    // ── HTTPS transport (long polling) ─────────────────────────────
+
+    async http(op, body, timeoutMs) {
+      const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+      const timer = setTimeout(() => { if (ctrl) ctrl.abort(); }, timeoutMs || 15000);
+      if (op === 'poll') this.pollCtrl = ctrl;
+      try {
+        let res;
+        try {
+          res = await fetch(HTTP_BASE + '/h/' + op, {
+            method: 'POST',
+            headers: { 'Content-Type': 'text/plain;charset=UTF-8' }, // a "simple" request: no CORS preflight
+            body: JSON.stringify(body),
+            cache: 'no-store',
+            credentials: 'omit',
+            keepalive: op === 'leave',
+            signal: ctrl ? ctrl.signal : undefined,
+          });
+        } catch (e) {
+          const err = new QError('server', 'Could not reach the QSend server. Check your internet connection and try again.');
+          err.network = true;
+          throw err;
+        }
+        let data = null;
+        try { data = await res.json(); } catch (e) { data = null; }
+        if (!res.ok) {
+          const err = new QError('server', (data && data.error) || 'The QSend server answered with an error (' + res.status + ').');
+          err.status = res.status;
+          err.serverCode = data && data.code;
+          throw err;
+        }
+        return data || {};
+      } finally {
+        clearTimeout(timer);
+        if (op === 'poll' && this.pollCtrl === ctrl) this.pollCtrl = null;
+      }
+    }
+
+    async httpStart() {
+      try {
+        const msg = this.role === 'send'
+          ? await this.http('create', { v: PROTO, app: VERSION })
+          : await this.http('join', { v: PROTO, app: VERSION, code: this.code, token: this.token || undefined });
+        if (this.closed) return;
+        if (this.role === 'send') this.code = msg.code;
+        this.token = msg.token;
+        setIceConfig(msg.ice);
+        Log.info('signal', (this.role === 'send' ? 'session ' + this.code + ' created' : 'joined session ' + this.code) + ' (HTTPS)');
+        this.markReady();
+        this.settleWaiter(Object.assign({ type: this.role === 'send' ? 'created' : 'joined' }, msg));
+        this.pollLoop(false);
+      } catch (e) {
+        if (e && e.serverCode && FATAL_CODES.indexOf(e.serverCode) !== -1) this.fatal = true;
+        if (this.waiter) this.failWaiter(e instanceof QError ? e : new QError('server'));
+        else this.emit('lost', { resumable: false });
+      }
+    }
+
+    async pollLoop(resuming) {
+      if (this.polling || this.closed) return;
+      this.polling = true;
+      let failures = 0;
+      while (!this.closed && !this.fatal && this.transport === 'http') {
+        try {
+          // After (re)connecting, the first poll returns at once so the session is usable immediately.
+          const quick = !this.ready || resuming;
+          const res = await this.http('poll', { code: this.code, role: this.role, token: this.token, after: this.lastSeq, wait: quick ? 0 : 1 }, 35000);
+          if (this.closed) break;
+          if (!this.ready || resuming) {
+            this.markReady();
+            if (resuming || failures) {
+              Log.info('signal', 'session resumed over HTTPS' + (res.peer ? ' (other device online)' : ''));
+              this.emit('resumed', { peer: !!res.peer });
+            }
+            resuming = false;
+          }
+          failures = 0;
+          for (const item of res.msgs || []) {
+            if (!item || typeof item.seq !== 'number' || item.seq <= this.lastSeq) continue;
+            this.lastSeq = item.seq;
+            this.dispatch(item.msg);
+            if (this.closed) break;
+          }
+        } catch (e) {
+          if (this.closed) break;
+          if (e.status === 404 || e.status === 403) {
+            this.fatal = true;
+            this.ready = false;
+            this.emit('session-expired', { reason: 'expired' });
+            break;
+          }
+          failures++;
+          this.ready = false;
+          if (failures === 1) this.emit('reconnecting', { attempt: failures });
+          if (failures > 10) {
+            this.emit('lost', { resumable: true });
+            break;
+          }
+          await new Promise((resolve) => {
+            const t = setTimeout(resolve, Math.min(8000, 400 * Math.pow(2, failures)));
+            this.wakePoll = () => { clearTimeout(t); resolve(); };
+          });
+          this.wakePoll = null;
+        }
+      }
+      this.polling = false;
+    }
+
+    scheduleFlush() {
+      if (this.flushTimer || this.flushing || this.closed) return;
+      this.flushTimer = setTimeout(() => {
+        this.flushTimer = null;
+        this.flushOutbox();
+      }, 15);
+    }
+
+    async flushOutbox() {
+      if (this.flushing || this.closed || !this.token || !this.outbox.length) return;
+      this.flushing = true;
+      let failures = 0;
+      while (this.outbox.length && !this.closed && !this.fatal) {
+        const batch = this.outbox.slice(0, 40);
+        try {
+          await this.http('send', { code: this.code, role: this.role, token: this.token, msgs: batch });
+          this.outbox.splice(0, batch.length);
+          failures = 0;
+        } catch (e) {
+          if (e.status === 404 || e.status === 403) {
+            this.outbox = [];
+            break;
+          }
+          if (++failures > 6) break;
+          await new Promise((r) => setTimeout(r, Math.min(5000, 300 * Math.pow(2, failures))));
+        }
+      }
+      this.flushing = false;
+      if (this.outbox.length && !this.closed && !this.fatal && failures <= 6) this.scheduleFlush();
+    }
+
     /** endSession: also tells the server to delete the room for both devices. */
     close(endSession) {
       this.closed = true;
       clearTimeout(this.retryTimer);
+      clearTimeout(this.flushTimer);
       this.stopPing();
+      if (this.wakePoll) this.wakePoll();
+      if (this.pollCtrl) { try { this.pollCtrl.abort(); } catch (e) { /* ignore */ } }
+      if (this.transport === 'http' && endSession && this.token) {
+        this.http('leave', { code: this.code, role: this.role, token: this.token }).catch(() => {});
+      }
       const ws = this.ws;
       this.ws = null;
       if (ws) {
@@ -2434,7 +2656,6 @@
 
     registerServiceWorker();
     checkForUpdate();
-    getIceConfig();
     takeSharedFiles();
 
     if (!openLinkFromHash()) {
@@ -2453,8 +2674,11 @@
     log: () => Log.lines.slice(),
     debug: {
       shareUrl: () => S.shareUrl,
+      transport: () => (S.signal ? S.signal.transport : null),
       dropSignal() {
-        if (S.signal && S.signal.ws) S.signal.ws.close(4999, 'test');
+        if (!S.signal) return;
+        if (S.signal.ws) S.signal.ws.close(4999, 'test');
+        else if (S.signal.pollCtrl) S.signal.pollCtrl.abort(); // HTTPS mode: interrupt the poll
       },
     },
   };

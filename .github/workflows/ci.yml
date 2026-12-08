@@ -22,7 +22,7 @@ jobs:
         run: node tests/check.js
 
   e2e:
-    name: Transfer ${{ matrix.sender }} → ${{ matrix.receiver }}
+    name: Transfer ${{ matrix.sender }} → ${{ matrix.receiver }}${{ matrix.transport && format(' over {0}', matrix.transport) || '' }}
     needs: check
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
@@ -31,6 +31,8 @@ jobs:
       matrix:
         include:
           - { os: ubuntu-latest, sender: chromium, receiver: chromium, browsers: chromium }
+          # Everything over the HTTPS fallback (used when a WebSocket cannot be opened)
+          - { os: ubuntu-latest, sender: chromium, receiver: chromium, browsers: chromium, transport: http }
           - { os: ubuntu-latest, sender: firefox, receiver: chromium, browsers: chromium firefox }
           - { os: ubuntu-latest, sender: chromium, receiver: firefox, browsers: chromium firefox }
           # Playwright's WebKit build (Safari's engine). In CI its WebRTC stack has
@@ -55,6 +57,7 @@ jobs:
         env:
           SENDER: ${{ matrix.sender }}
           RECEIVER: ${{ matrix.receiver }}
+          TRANSPORT: ${{ matrix.transport }}
         run: npm test
 
   safari:

@@ -40,7 +40,7 @@ Open QSend on the receiving device and type the 6-digit code. Both screens then 
                 introduces the devices; never sees file data
 ```
 
-1. **Signaling** — the sender opens a WebSocket to the signaling server and gets a room with a 6-digit code. The receiver joins the room with the code. The server only relays the WebRTC connection setup (SDP offer/answer and ICE candidates) between the two. Each room is its own Durable Object; phones that drop the socket when the screen turns off reconnect with a resume token.
+1. **Signaling** — the sender opens a WebSocket to the signaling server and gets a room with a 6-digit code. The receiver joins the room with the code. The server only relays the WebRTC connection setup (SDP offer/answer and ICE candidates) between the two. Each room is its own Durable Object; phones that drop the socket when the screen turns off reconnect with a resume token. Where a WebSocket cannot be opened (some antivirus web shields, proxies and network setups break them), the app automatically uses plain HTTPS requests to the same server instead — both devices still end up in the same room.
 2. **Peer-to-peer connection** — the browsers open a WebRTC data channel directly to each other (on the same Wi-Fi this stays inside your network). If a direct path is impossible (strict NAT, mobile data, corporate networks) and a TURN relay is configured, traffic is relayed — still end-to-end encrypted.
 3. **Key exchange** — over the data channel the devices run an ECDH P-256 key exchange with a commitment, derive keys with HKDF-SHA-256 and confirm them before any file data is sent.
 4. **Transfer** — files are read in 1 MiB blocks and sent as 16–64 KiB AES-256-GCM frames with counter nonces (a reordered, replayed or modified frame fails to decrypt). Flow control keeps memory use bounded; the receiver acknowledges progress and confirms each file, and its size is verified before the file is offered for saving.
@@ -60,6 +60,7 @@ No cookies, no analytics, no third-party scripts or fonts: everything is served 
 ## Troubleshooting
 
 * **"The other device is running an old, cached copy of QSend."** Reload QSend on that device (on a phone close the tab and open the link again). The version is shown at the bottom of the page — both devices should show the same one.
+* **"Could not reach the QSend server".** Check the internet connection. QSend tries a WebSocket first and then plain HTTPS; if both fail, a firewall, proxy or content blocker is blocking `qsend-signal.qsend-test.workers.dev` — allow it.
 * **Stuck on "Connecting…" / "could not reach each other directly".** Some networks block peer-to-peer connections (guest or office Wi-Fi, some mobile networks, VPNs). Put both devices on the same Wi-Fi and turn VPNs off — or configure the TURN relay (below), which makes connections work on practically every network.
 * **"WebRTC is turned off" on iPhone.** Lockdown Mode disables WebRTC. Exclude the site: *Settings → Privacy & Security → Lockdown Mode → Configure Web Browsing*.
 * **Something else.** Open **Connection log** at the bottom of the page, tap **Copy log** on both devices and include it when you report the problem.

@@ -9,7 +9,8 @@
  *   ONLY=link,manual npm test                  # run some scenarios
  *   SENDER=webkit RECEIVER=chromium npm test   # cross-browser (chromium | firefox | webkit)
  *
- * Scenarios: link, manual, more, resume, bye, legacy, iphone, sw, stale
+ * Scenarios: link, manual, more, resume, bye, http, mixed, fallback, legacy, iphone, sw, stale
+ *   TRANSPORT=http npm test                    # run everything over the HTTPS fallback
  */
 'use strict';
 
@@ -34,7 +35,17 @@ const browsers = {}; // name → launched browser
 const TIMEOUT = 120000;
 const APP_VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, 'version.json'), 'utf8')).version;
 
-const pageUrl = BASE + (SIGNAL ? '?signal=' + encodeURIComponent(SIGNAL) : '');
+const TRANSPORT = process.env.TRANSPORT || ''; // force "http" or "ws" for every page
+
+function pageFor(opts) {
+  const o = opts || {};
+  const params = new URLSearchParams();
+  if (SIGNAL && !o.base) params.set('signal', SIGNAL);
+  if (o.transport) params.set('transport', o.transport);
+  const q = params.toString();
+  return (o.base || BASE) + (q ? '?' + q : '');
+}
+const pageUrl = pageFor({ transport: TRANSPORT });
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'qsend-e2e-'));
 let failures = 0;
 
@@ -101,8 +112,8 @@ const waitPhase = (p, phases, timeout) => p.page.waitForFunction(
   (ph) => ph.indexOf(window.__qsend.state().phase) !== -1, phases, { timeout: timeout || TIMEOUT },
 );
 
-async function startSender(s, files) {
-  await s.page.goto(pageUrl);
+async function startSender(s, files, url) {
+  await s.page.goto(url || pageUrl);
   await s.page.setInputFiles('#file-input', payload(files));
   await s.page.click('#create-btn');
   await waitPhase(s, ['waiting'], 20000);
@@ -255,6 +266,85 @@ const scenarios = {
     if ((await state(s)).phase !== 'idle') throw new Error('sender did not reset');
     await s.ctx.close();
     await r.ctx.close();
+  },
+
+  // Both devices on the HTTPS fallback (long polling), link and typed code.
+  async http() {
+    const files = [makeFile('over-https.bin', 3 * 1024 * 1024 + 5), makeFile('notes.txt', 999)];
+    const s = await peer('sender', 'sender');
+    const r = await peer('receiver', 'receiver');
+    const link = await startSender(s, files, pageFor({ transport: 'http' }));
+    await r.page.goto(link);
+    await waitPhase(s, ['linked']);
+    await waitPhase(r, ['received']);
+    await checkDownloads(r, files, 'http');
+    for (const p of [s, r]) {
+      if ((await p.page.evaluate(() => window.__qsend.debug.transport())) !== 'http') throw new Error(p.name + ' did not use HTTPS');
+    }
+    assertClean([s, r]);
+    await s.ctx.close();
+    await r.ctx.close();
+  },
+
+  // Sender on HTTPS, receiver on WebSocket — the server bridges the two.
+  async mixed() {
+    const files = [makeFile('mixed.bin', 1024 * 1024 + 3)];
+    const s = await peer('sender', 'sender');
+    const r = await peer('receiver', 'receiver');
+    await startSender(s, files, pageFor({ transport: 'http' }));
+    const { code } = await state(s);
+    await r.page.goto(pageFor({ transport: 'ws' }));
+    await r.page.fill('#code-input', code);
+    await r.page.click('#join-btn');
+    await waitPhase(s, ['confirm']);
+    await waitPhase(r, ['confirm']);
+    await r.page.click('#accept-btn');
+    await s.page.click('#start-btn');
+    await waitPhase(s, ['linked']);
+    await waitPhase(r, ['received']);
+    await checkDownloads(r, files, 'mixed');
+    if ((await r.page.evaluate(() => window.__qsend.debug.transport())) !== 'ws') throw new Error('receiver did not use the WebSocket');
+    assertClean([s, r]);
+    await s.ctx.close();
+    await r.ctx.close();
+  },
+
+  // A network/browser that breaks WebSockets: the app must notice and switch
+  // to HTTPS by itself, and remember that for the next session.
+  async fallback() {
+    const port = PORT + 5;
+    const server = spawn(process.execPath, [path.join(ROOT, 'server', 'index.js')], {
+      env: Object.assign({}, process.env, { PORT: String(port), NO_WEBSOCKET: '1' }),
+      stdio: VERBOSE ? 'inherit' : 'ignore',
+    });
+    try {
+      await waitHealth(`http://localhost:${port}/health`, 10000);
+      const base = `http://localhost:${port}/`;
+      const files = [makeFile('fallback.bin', 2 * 1024 * 1024 + 9)];
+      const s = await peer('sender', 'sender');
+      const r = await peer('receiver', 'receiver');
+      const link = await startSender(s, files, base);
+      await r.page.goto(link);
+      await waitPhase(s, ['linked']);
+      await waitPhase(r, ['received']);
+      await checkDownloads(r, files, 'fallback');
+      const logs = await s.page.evaluate(() => window.__qsend.log());
+      if (!logs.some((l) => /continuing over HTTPS/.test(l))) throw new Error('sender did not report the fallback');
+      // Second session on the same device goes straight to HTTPS.
+      await s.page.click('#reset-btn');
+      await s.page.setInputFiles('#file-input', payload([makeFile('again.txt', 10)]));
+      await s.page.click('#create-btn');
+      await waitPhase(s, ['waiting'], 20000);
+      const logs2 = await s.page.evaluate(() => window.__qsend.log());
+      if (!logs2.some((l) => /WebSockets failed on this device before/.test(l))) throw new Error('fallback was not remembered');
+      s.errors = s.errors.filter((e) => !/WebSocket/.test(e));
+      r.errors = r.errors.filter((e) => !/WebSocket/.test(e));
+      assertClean([s, r]);
+      await s.ctx.close();
+      await r.ctx.close();
+    } finally {
+      server.kill();
+    }
   },
 
   // Receiver is an iPhone (Safari engine, iOS code paths: no automatic
@@ -456,7 +546,7 @@ const scenarios = {
   for (const name of names) {
     const t = Date.now();
     activePeers = [];
-    if (missing.length && ['link', 'manual', 'more', 'resume', 'bye', 'iphone'].indexOf(name) !== -1) {
+    if (missing.length && ['link', 'manual', 'more', 'resume', 'bye', 'http', 'mixed', 'fallback', 'iphone'].indexOf(name) !== -1) {
       log(`  - ${name} skipped (no WebRTC in ${missing.join(', ')})`);
       continue;
     }
