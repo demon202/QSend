@@ -52,6 +52,9 @@ jobs:
       - name: Install browsers
         working-directory: tests
         run: npx playwright install --with-deps ${{ matrix.browsers }}
+      - name: Install a TURN server (for the relay test)
+        if: runner.os == 'Linux'
+        run: sudo apt-get install -y -q coturn
       - name: Transfer real files between two browsers
         working-directory: tests
         env:

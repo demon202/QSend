@@ -7,10 +7,11 @@ compatibility_date = "2025-06-01"
 # "http://localhost:*" matches any local port, for development.
 ALLOWED_ORIGINS = "https://demon202.github.io,http://localhost,http://localhost:*,http://127.0.0.1:*"
 
-# Optional TURN relay for strict networks (Cloudflare Realtime → TURN Server).
-# Set as secrets, never here:
-#   npx wrangler secret put TURN_KEY_ID
+# TURN relay for networks where devices can't reach each other directly
+# (Cloudflare dashboard → Realtime → TURN Server). Set as secrets, never here:
+#   npx wrangler secret put TURN_KEY_ID          (Windows PowerShell: npx.cmd …)
 #   npx wrangler secret put TURN_KEY_API_TOKEN
+# https://qsend-signal.qsend-test.workers.dev/health then shows "relay": true.
 
 [[durable_objects.bindings]]
 name = "SESSIONS"

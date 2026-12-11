@@ -147,8 +147,8 @@ const SPECS = [
   { name: 'empty.bin', size: 0 },
 ];
 
-async function linkTransfer(sender, receiver) {
-  await sender.open(BASE);
+async function linkTransfer(sender, receiver, senderQuery) {
+  await sender.open(BASE + (senderQuery ? '?' + senderQuery : ''));
   const picked = await sender.run(inPage.pick, SPECS);
   if (picked.queued !== SPECS.length) throw new Error(`${sender.name}: picked ${picked.queued}/${SPECS.length} files`);
   await sender.run(inPage.click, 'create-btn');
@@ -159,6 +159,16 @@ async function linkTransfer(sender, receiver) {
   await sender.until(phaseIs(['linked']), 'sender to finish');
   await receiver.until(phaseIs(['received']), 'receiver to finish');
   return compare(picked.expected, await receiver.run(inPage.hashes));
+}
+
+/** No direct path from the sender (?ice=relay without a TURN server): the data must go through the server. */
+async function serverRelayTransfer(sender, receiver, senderQuery) {
+  await linkTransfer(sender, receiver, senderQuery);
+  for (const p of [sender, receiver]) {
+    const st = await p.run(inPage.state);
+    if (!st.relay || st.p2p) throw new Error(p.name + ' did not use the server relay: ' + JSON.stringify(st));
+  }
+  return 'via the server relay';
 }
 
 async function manualTransfer(sender, receiver) {
@@ -221,6 +231,9 @@ function compare(expected, got) {
     ['Chromium → Safari (link)', (c) => linkTransfer(c, safari)],
     ['Safari → Chromium (link)', (c) => linkTransfer(safari, c)],
     ['Chromium → Safari (typed code + symbols)', (c) => manualTransfer(c, safari)],
+    // Like Brave on a PC (HTTPS fallback, no direct path) sending to an iPhone.
+    ['Chromium over HTTPS → Safari, no direct path', (c) => serverRelayTransfer(c, safari, 'ice=relay&transport=http')],
+    ['Safari → Chromium, no direct path', (c) => serverRelayTransfer(safari, c, 'ice=relay')],
   ];
   for (const [title, fn] of scenarios) {
     const ctx = await chromium.newContext();

@@ -9,13 +9,16 @@
  *   ONLY=link,manual npm test                  # run some scenarios
  *   SENDER=webkit RECEIVER=chromium npm test   # cross-browser (chromium | firefox | webkit)
  *
- * Scenarios: link, manual, more, resume, bye, http, mixed, fallback, legacy, iphone, sw, stale
+ * Scenarios: link, manual, more, resume, bye, http, mixed, fallback, flaky, lostjoin,
+ *            relay, srelay, srelayhttp, srelaymixed, srelayrecv, srelaydrop,
+ *            legacy, iphone, sw, stale
  *   TRANSPORT=http npm test                    # run everything over the HTTPS fallback
+ *   ("relay" needs coturn's turnserver on the PATH, e.g. apt-get install coturn)
  */
 'use strict';
 
 const playwright = require('playwright');
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
@@ -87,6 +90,56 @@ async function waitHealth(url, ms) {
   throw new Error('server did not start: ' + url);
 }
 
+/** Starts ../server/index.js on its own port with extra environment variables. */
+async function extraServer(port, vars) {
+  const server = spawn(process.execPath, [path.join(ROOT, 'server', 'index.js')], {
+    env: Object.assign({}, process.env, { PORT: String(port) }, vars),
+    stdio: VERBOSE ? 'inherit' : 'ignore',
+  });
+  await waitHealth(`http://localhost:${port}/health`, 10000);
+  return server;
+}
+
+/** The share link with query parameters set (the #fragment is kept). */
+function withQuery(link, query) {
+  const u = new URL(link);
+  for (const [k, v] of new URLSearchParams(query)) u.searchParams.set(k, v);
+  return u.toString();
+}
+
+const logOf = (p) => p.page.evaluate(() => window.__qsend.log());
+// Failed requests the fault-injection servers cause on purpose.
+const injectedFault = (e) => /Failed to load resource|ERR_|status of 503|WebSocket|ws:\/\/|was interrupted|NetworkError|establish a connection/i.test(e);
+
+/**
+ * The devices must have connected directly (WebRTC), not through the server
+ * relay — otherwise a broken direct path would go unnoticed. Playwright's
+ * WebKit build often can't do WebRTC in CI, so there it is only reported.
+ */
+async function expectDirect(peers) {
+  for (const p of peers) {
+    const st = await state(p);
+    if (st.p2p && !st.relay) continue;
+    if (/webkit/.test(p.name)) {
+      log('    note: ' + p.name + ' connected through the server relay, not directly');
+      continue;
+    }
+    throw new Error(p.name + ' did not connect directly: ' + JSON.stringify(st));
+  }
+}
+
+/** Both devices must report the server relay (over the given transport) and the badge must say so. */
+async function expectServerRelay(p, over) {
+  const st = await state(p);
+  if (!st.relay || st.p2p) throw new Error(p.name + ' is not using the server relay: ' + JSON.stringify(st));
+  const lines = await logOf(p);
+  if (!lines.some((l) => l.indexOf('relaying through the QSend server over ' + over) !== -1)) {
+    throw new Error(p.name + ' did not relay over ' + over + ': ' + (lines.find((l) => /relaying through/.test(l)) || '(no relay line)'));
+  }
+  const badge = (await p.page.textContent('#conn-label')) || '';
+  if (badge.indexOf('via QSend server') === -1) throw new Error(p.name + ' badge says "' + badge + '"');
+}
+
 async function peer(role, name, contextOptions) {
   const browser = browsers[role === 'sender' ? SENDER : role === 'receiver' ? RECEIVER : role];
   const ctx = await browser.newContext(Object.assign({ acceptDownloads: true }, contextOptions || {}));
@@ -112,9 +165,9 @@ const waitPhase = (p, phases, timeout) => p.page.waitForFunction(
   (ph) => ph.indexOf(window.__qsend.state().phase) !== -1, phases, { timeout: timeout || TIMEOUT },
 );
 
-async function startSender(s, files, url) {
+async function startSender(s, files, url, byPath) {
   await s.page.goto(url || pageUrl);
-  await s.page.setInputFiles('#file-input', payload(files));
+  await s.page.setInputFiles('#file-input', byPath ? files.map((f) => f.path) : payload(files)); // over 50 MB: by path
   await s.page.click('#create-btn');
   await waitPhase(s, ['waiting'], 20000);
   return s.page.evaluate(() => window.__qsend.debug.shareUrl());
@@ -165,6 +218,7 @@ const scenarios = {
     await waitPhase(r, ['received']);
     const ms = Date.now() - t0;
     await checkDownloads(r, files, 'link');
+    await expectDirect([s, r]);
     const st = await state(r);
     if (!st.keyed) throw new Error('link session was not keyed');
     const url = r.page.url();
@@ -198,6 +252,7 @@ const scenarios = {
     await waitPhase(s, ['linked']);
     await waitPhase(r, ['received']);
     await checkDownloads(r, files, 'manual');
+    await expectDirect([s, r]);
     if ((await state(r)).keyed) throw new Error('manual session claims to be keyed');
     assertClean([s, r]);
     log(`    symbols ${sasS}`);
@@ -278,6 +333,7 @@ const scenarios = {
     await waitPhase(s, ['linked']);
     await waitPhase(r, ['received']);
     await checkDownloads(r, files, 'http');
+    await expectDirect([s, r]);
     for (const p of [s, r]) {
       if ((await p.page.evaluate(() => window.__qsend.debug.transport())) !== 'http') throw new Error(p.name + ' did not use HTTPS');
     }
@@ -337,14 +393,225 @@ const scenarios = {
       await waitPhase(s, ['waiting'], 20000);
       const logs2 = await s.page.evaluate(() => window.__qsend.log());
       if (!logs2.some((l) => /WebSockets failed on this device before/.test(l))) throw new Error('fallback was not remembered');
-      s.errors = s.errors.filter((e) => !/WebSocket/.test(e));
-      r.errors = r.errors.filter((e) => !/WebSocket/.test(e));
+      // The refused WebSocket is expected here (Chrome and Firefox word it differently).
+      const wsRefused = (e) => /WebSocket|establish a connection to the server at ws/.test(e);
+      s.errors = s.errors.filter((e) => !wsRefused(e));
+      r.errors = r.errors.filter((e) => !wsRefused(e));
       assertClean([s, r]);
       await s.ctx.close();
       await r.ctx.close();
     } finally {
       server.kill();
     }
+  },
+
+  // The server cannot be reached for a moment when a session starts (this is
+  // what showed "Could not reach the QSend server" in Brave): both devices
+  // must retry by themselves instead of giving up.
+  async flaky() {
+    const port = PORT + 10;
+    const server = await extraServer(port, { FLAKY_WS: '1', FLAKY_HTTP: '2' });
+    try {
+      const base = `http://localhost:${port}/`;
+      const files = [makeFile('flaky.bin', 1024 * 1024 + 1)];
+      const s = await peer('sender', 'sender');
+      const r = await peer('receiver', 'receiver');
+      // Sender over WebSocket: its first connection dies right after opening.
+      const link = await startSender(s, files, pageFor({ base, transport: 'ws' }));
+      // Receiver over HTTPS: its first join gets a network error, the second a 503.
+      await r.page.goto(withQuery(link, 'transport=http'));
+      await waitPhase(s, ['linked']);
+      await waitPhase(r, ['received']);
+      await checkDownloads(r, files, 'flaky');
+      const retries = async (p) => (await logOf(p)).filter((l) => /trying again/.test(l)).length;
+      if ((await retries(s)) !== 1) throw new Error('sender retried ' + (await retries(s)) + ' times, expected 1');
+      if ((await retries(r)) !== 2) throw new Error('receiver retried ' + (await retries(r)) + ' times, expected 2');
+      s.errors = s.errors.filter((e) => !injectedFault(e));
+      r.errors = r.errors.filter((e) => !injectedFault(e));
+      assertClean([s, r]);
+      await s.ctx.close();
+      await r.ctx.close();
+    } finally {
+      server.kill();
+    }
+  },
+
+  // The answer to the receiver's join is lost after the server paired it. The
+  // retry must get the same session back, not "another device has connected".
+  async lostjoin() {
+    const port = PORT + 11;
+    const server = await extraServer(port, { LOSE_JOIN_REPLY: '2' });
+    try {
+      const base = `http://localhost:${port}/`;
+      for (const transport of ['http', 'ws']) {
+        const files = [makeFile('lost-' + transport + '.bin', 512 * 1024 + 3)];
+        const s = await peer('sender', 'sender');
+        const r = await peer('receiver', 'receiver');
+        const link = await startSender(s, files, pageFor({ base, transport: 'ws' }));
+        await r.page.goto(withQuery(link, 'transport=' + transport));
+        await waitPhase(s, ['linked']);
+        await waitPhase(r, ['received']);
+        await checkDownloads(r, files, 'lostjoin-' + transport);
+        if (!(await logOf(r)).some((l) => /trying again/.test(l))) throw new Error(transport + ': the lost join was not retried');
+        s.errors = s.errors.filter((e) => !injectedFault(e));
+        r.errors = r.errors.filter((e) => !injectedFault(e));
+        assertClean([s, r]);
+        await s.ctx.close();
+        await r.ctx.close();
+      }
+    } finally {
+      server.kill();
+    }
+  },
+
+  // Devices that cannot reach each other directly connect through the TURN
+  // relay. ?ice=relay forbids direct paths, so only the relay can work.
+  async relay() {
+    if (spawnSync('sh', ['-c', 'command -v turnserver']).status !== 0) { log('    skipped (coturn is not installed)'); return; }
+    const ip = Object.values(os.networkInterfaces()).flat().find((a) => a && a.family === 'IPv4' && !a.internal);
+    const host = ip ? ip.address : '127.0.0.1';
+    const turnPort = 3478 + 13;
+    const turn = spawn('turnserver', ['-n', '--listening-ip', host, '--relay-ip', host, '--listening-port', String(turnPort),
+      '--min-port', '49200', '--max-port', '49400', '--lt-cred-mech', '--user', 'qsend:relay-test', '--realm', 'qsend.test',
+      '--fingerprint', '--no-tls', '--no-dtls', '--no-cli', '--allow-loopback-peers', '--log-file', 'stdout', '--simple-log'],
+    { stdio: VERBOSE ? 'inherit' : 'ignore' });
+    const port = PORT + 12;
+    let server = null;
+    try {
+      server = await extraServer(port, {
+        ICE_SERVERS_JSON: JSON.stringify([{ urls: [`turn:${host}:${turnPort}?transport=udp`], username: 'qsend', credential: 'relay-test' }]),
+      });
+      const base = `http://localhost:${port}/`;
+      const files = [makeFile('relayed.bin', 3 * 1024 * 1024 + 17)];
+      const s = await peer('sender', 'sender');
+      const r = await peer('receiver', 'receiver');
+      const link = await startSender(s, files, base + '?ice=relay');
+      await r.page.goto(withQuery(link, 'ice=relay'));
+      await waitPhase(s, ['linked']);
+      await waitPhase(r, ['received']);
+      await checkDownloads(r, files, 'relay');
+      for (const p of [s, r]) {
+        const route = (await logOf(p)).find((l) => /\[p2p\] route:/.test(l)) || '(no route logged)';
+        if (!/relay/.test(route)) throw new Error(p.name + ' did not go through the relay: ' + route);
+      }
+      const badge = await r.page.textContent('#conn-label').catch(() => '');
+      log('    ' + (await logOf(s)).find((l) => /\[p2p\] route:/.test(l)).replace(/^.*route: /, 'route: ') + (badge ? ' · "' + badge.trim() + '"' : ''));
+      assertClean([s, r]);
+      await s.ctx.close();
+      await r.ctx.close();
+    } finally {
+      if (server) server.kill();
+      turn.kill();
+    }
+  },
+
+  // These networks allow no direct connection (here: the sender offers no
+  // network addresses at all). The encrypted transfer goes through the
+  // server instead — WebSocket on both sides — then a second batch.
+  async srelay() {
+    const files = [makeFile('empty-relay.bin', 0), makeFile('relay notes ✓.txt', 4321), makeFile('relay-big.bin', 24 * 1024 * 1024 + 5)];
+    const more = [makeFile('relay-more.bin', 3 * 1024 * 1024 + 1)];
+    const s = await peer('sender', 'sender');
+    const r = await peer('receiver', 'receiver');
+    const link = await startSender(s, files, withQuery(pageFor({ transport: 'ws' }), 'ice=relay'));
+    const t0 = Date.now();
+    await r.page.goto(link);
+    await waitPhase(s, ['linked']);
+    await waitPhase(r, ['received']);
+    const ms = Date.now() - t0;
+    await checkDownloads(r, files, 'srelay');
+    for (const p of [s, r]) await expectServerRelay(p, 'its WebSocket');
+    await s.page.setInputFiles('#file-input', payload(more));
+    await s.page.click('#send-more-btn');
+    await r.page.waitForFunction(() => window.__qsend.state().received === 4, null, { timeout: TIMEOUT });
+    await checkDownloads(r, more, 'srelay-more');
+    assertClean([s, r]);
+    log(`    24 MB through the server in ${ms} ms`);
+    await s.ctx.close();
+    await r.ctx.close();
+  },
+
+  // The same over the HTTPS fallback on both sides.
+  async srelayhttp() {
+    const files = [makeFile('https-relay.bin', 9 * 1024 * 1024 + 3), makeFile('tiny.txt', 77)];
+    const s = await peer('sender', 'sender');
+    const r = await peer('receiver', 'receiver');
+    const link = await startSender(s, files, withQuery(pageFor({ transport: 'http' }), 'ice=relay'));
+    await r.page.goto(link);
+    await waitPhase(s, ['linked']);
+    await waitPhase(r, ['received']);
+    await checkDownloads(r, files, 'srelayhttp');
+    for (const p of [s, r]) await expectServerRelay(p, 'HTTPS');
+    assertClean([s, r]);
+    await s.ctx.close();
+    await r.ctx.close();
+  },
+
+  // Like Brave (HTTPS fallback) sending to Safari on iPhone (WebSocket), with a
+  // typed code: the symbols are compared and confirmed over the relay.
+  async srelaymixed() {
+    const files = [makeFile('IMG_relay.HEIC', 4 * 1024 * 1024 + 9), makeFile('memo.txt', 1500)];
+    const s = await peer('sender', 'sender');
+    const r = await peer('receiver', 'receiver');
+    await startSender(s, files, withQuery(pageFor({ transport: 'http' }), 'ice=relay'));
+    const { code } = await state(s);
+    await r.page.goto(pageFor({ transport: 'ws' }));
+    await r.page.fill('#code-input', code);
+    await r.page.click('#join-btn');
+    await waitPhase(s, ['confirm']);
+    await waitPhase(r, ['confirm']);
+    const sasS = await s.page.textContent('#send-verify .sas');
+    const sasR = await r.page.textContent('#recv-verify .sas');
+    if (!sasS || sasS !== sasR) throw new Error(`security symbols differ: ${sasS} / ${sasR}`);
+    await r.page.click('#accept-btn');
+    await s.page.click('#start-btn');
+    await waitPhase(s, ['linked']);
+    await waitPhase(r, ['received']);
+    await checkDownloads(r, files, 'srelaymixed');
+    await expectServerRelay(s, 'HTTPS');
+    await expectServerRelay(r, 'its WebSocket');
+    assertClean([s, r]);
+    await s.ctx.close();
+    await r.ctx.close();
+  },
+
+  // Here it is the receiver that cannot connect directly: it tells the
+  // sender, which switches to the relay.
+  async srelayrecv() {
+    const files = [makeFile('receiver-blocked.bin', 2 * 1024 * 1024 + 33)];
+    const s = await peer('sender', 'sender');
+    const r = await peer('receiver', 'receiver');
+    const link = await startSender(s, files, pageFor({ transport: 'ws' }));
+    await r.page.goto(withQuery(link, 'ice=relay'));
+    await waitPhase(s, ['linked']);
+    await waitPhase(r, ['received']);
+    await checkDownloads(r, files, 'srelayrecv');
+    for (const p of [s, r]) await expectServerRelay(p, 'its WebSocket');
+    assertClean([s, r]);
+    await s.ctx.close();
+    await r.ctx.close();
+  },
+
+  // The sender's server connection drops in the middle of a relayed transfer:
+  // both devices must stop with "connection lost" — never a false security alarm.
+  async srelaydrop() {
+    const files = [makeFile('interrupted.bin', 200 * 1024 * 1024)];
+    const s = await peer('sender', 'sender');
+    const r = await peer('receiver', 'receiver');
+    const link = await startSender(s, files, withQuery(pageFor({ transport: 'ws' }), 'ice=relay'), true);
+    await r.page.goto(link);
+    await waitPhase(r, ['receiving']);
+    await r.page.waitForFunction(() => /\d/.test((document.querySelector('#recv-batches .batch') || {}).textContent || ''), null, { timeout: TIMEOUT });
+    await s.page.evaluate(() => window.__qsend.debug.dropSignal());
+    await waitPhase(s, ['error'], 20000);
+    await waitPhase(r, ['error', 'ended'], 20000);
+    for (const p of [s, r]) {
+      const text = (await p.page.textContent('#banner-text').catch(() => '')) || (await p.page.textContent('#status').catch(() => '')) || '';
+      if (/Security check|tampered/i.test(text)) throw new Error(p.name + ' reported a false security alarm: ' + text);
+      log('    ' + p.name + ': ' + text.trim().slice(0, 90));
+    }
+    await s.ctx.close();
+    await r.ctx.close();
   },
 
   // Receiver is an iPhone (Safari engine, iOS code paths: no automatic
@@ -546,7 +813,7 @@ const scenarios = {
   for (const name of names) {
     const t = Date.now();
     activePeers = [];
-    if (missing.length && ['link', 'manual', 'more', 'resume', 'bye', 'http', 'mixed', 'fallback', 'iphone'].indexOf(name) !== -1) {
+    if (missing.length && ['link', 'manual', 'more', 'resume', 'bye', 'http', 'mixed', 'fallback', 'flaky', 'lostjoin', 'relay', 'srelay', 'srelayhttp', 'srelaymixed', 'srelayrecv', 'srelaydrop', 'iphone'].indexOf(name) !== -1) {
       log(`  - ${name} skipped (no WebRTC in ${missing.join(', ')})`);
       continue;
     }

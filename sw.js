@@ -12,13 +12,13 @@
  */
 'use strict';
 
-const VERSION = '2.0.2';
+const VERSION = '2.0.4';
 const SHELL_CACHE = 'qsend-shell-' + VERSION;
 const SHARE_CACHE = 'qsend-share';
 const SHELL = [
   './',
-  'app.js?v=2.0.2',
-  'assets/styles.css?v=2.0.2',
+  'app.js?v=2.0.4',
+  'assets/styles.css?v=2.0.4',
   'assets/qrcode.js?v=1.4.4',
   'manifest.json',
   'assets/icons/icon.svg',

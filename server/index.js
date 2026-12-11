@@ -18,6 +18,11 @@
  *   ICE_SERVERS_JSON   JSON array of RTCIceServer objects handed to clients
  *   CACHE_MAX_AGE      seconds of Cache-Control for static files (default 0)
  *   NO_WEBSOCKET=1     refuse WebSocket upgrades (tests the HTTPS fallback)
+ *
+ * Fault injection for the end-to-end tests
+ *   FLAKY_WS=n         drop the first n new WebSocket sessions right after they open
+ *   FLAKY_HTTP=n       fail the first n create/join requests (network error, then 503)
+ *   LOSE_JOIN_REPLY=n  pair the first n receivers, but lose the answer to their join
  */
 'use strict';
 
@@ -39,8 +44,19 @@ const POLL_WAIT_MS = Number(process.env.POLL_WAIT_MS || 20 * 1000);
 const HTTP_PRESENCE_MS = 45 * 1000;
 const MAILBOX_LIMIT = 200;
 const SIGNALING_TYPES = ['offer', 'answer', 'ice'];
+const RELAY_NOTICES = ['relay-open', 'relay-broken'];
+const RELAY_MAX_UPLOAD = 4 * 1024 * 1024;   // largest relay upload or WebSocket message
+const RELAY_MAX_POLL = 4 * 1024 * 1024;     // most relay bytes one poll returns
+const RELAY_MAX_QUEUED = 32 * 1024 * 1024;  // relay bytes waiting for one side (memory is 128 MB)
+const REC_HDR = 9;
 const CACHE_MAX_AGE = Number(process.env.CACHE_MAX_AGE || 0);
 const NO_WEBSOCKET = process.env.NO_WEBSOCKET === '1';
+const faults = {
+  ws: Number(process.env.FLAKY_WS || 0),
+  http: Number(process.env.FLAKY_HTTP || 0),
+  httpSeen: 0,
+  joinReply: Number(process.env.LOSE_JOIN_REPLY || 0),
+};
 const ALLOWED_ORIGINS = String(process.env.ALLOWED_ORIGINS || '*').split(',').map((s) => s.trim()).filter(Boolean);
 const ICE = {
   iceServers: process.env.ICE_SERVERS_JSON
@@ -54,6 +70,7 @@ const MSG = {
   ended: 'This code has expired, or the sender closed QSend. Ask for a new code.',
   busy: 'Another device has already connected with this code. Ask the sender for a new one.',
   badToken: 'This session can no longer be resumed. Start a new one.',
+  retry: 'The QSend server is busy for a moment. Please try again.',
 };
 
 const MIME = {
@@ -75,6 +92,15 @@ const MIME = {
  *          sockets:Set, timer, mail:{sender,receiver}, waiters:{…}, seen:{…} }
  */
 const rooms = new Map();
+/** code → { reason, at }: rooms that ended recently, so the other device learns why. */
+const ended = new Map();
+
+function endedInfo(code) {
+  const e = ended.get(code);
+  if (e && Date.now() - e.at < 10 * 60 * 1000) return e;
+  ended.delete(code);
+  return null;
+}
 
 // ── HTTP: static files, /health, /ice, /h/* ───────────────────────
 const server = http.createServer((req, res) => {
@@ -86,17 +112,23 @@ const server = http.createServer((req, res) => {
     res.writeHead(204, { ...cors, 'Access-Control-Allow-Methods': 'GET, POST', 'Access-Control-Allow-Headers': 'Content-Type', 'Access-Control-Max-Age': '86400' });
     return res.end();
   }
-  if (url.pathname === '/health') return sendJson(res, 200, { ok: true, proto: PROTO, rooms: rooms.size, transports: NO_WEBSOCKET ? ['http'] : ['websocket', 'http'] }, cors);
+  if (url.pathname === '/health') return sendJson(res, 200, { ok: true, proto: PROTO, relay: ICE.relay, serverRelay: true, rooms: rooms.size, transports: NO_WEBSOCKET ? ['http'] : ['websocket', 'http'] }, cors);
   if (url.pathname === '/ice') return sendJson(res, 200, ICE, cors);
   if (url.pathname.startsWith('/h/')) {
     if (origin && !originAllowed(origin)) return sendJson(res, 403, { error: 'This page is not allowed to use this server.', code: 'origin' }, cors);
     if (req.method !== 'POST') return sendJson(res, 405, { error: 'Use POST.', code: 'bad-request' }, cors);
+    if (url.pathname === '/h/rsend') {
+      return readRaw(req, RELAY_MAX_UPLOAD + 65536, (err, buf) => {
+        if (err) return sendJson(res, 413, { error: 'Request too large.', code: 'bad-request' }, cors);
+        return relayUpload(url.searchParams.get('code') || '', buf, res, cors);
+      });
+    }
     return readBody(req, (err, text) => {
       if (err) return sendJson(res, 413, { error: 'Request too large.', code: 'bad-request' }, cors);
       let body;
       try { body = JSON.parse(text || '{}'); } catch (e) { body = null; }
       if (!body || typeof body !== 'object') return sendJson(res, 400, { error: 'Bad request.', code: 'bad-request' }, cors);
-      handleHttp(url.pathname.slice(3), body, req, res, cors).catch(() => sendJson(res, 500, { error: 'Server error.' }, cors));
+      handleHttp(url.pathname.slice(3), body, req, res, cors).catch(() => sendJson(res, 503, { error: MSG.retry, code: 'retry' }, cors));
       return undefined;
     });
   }
@@ -120,6 +152,23 @@ function readBody(req, cb) {
     }
   });
   req.on('end', () => { if (!failed) cb(null, text); });
+}
+
+function readRaw(req, limit, cb) {
+  const chunks = [];
+  let size = 0;
+  let failed = false;
+  req.on('data', (chunk) => {
+    size += chunk.length;
+    if (size > limit && !failed) {
+      failed = true;
+      cb(new Error('too large'));
+      req.destroy();
+      return;
+    }
+    chunks.push(chunk);
+  });
+  req.on('end', () => { if (!failed) cb(null, Buffer.concat(chunks, size)); });
 }
 
 function serveStatic(pathname, req, res) {
@@ -165,6 +214,7 @@ function newRoom() {
     mail: { sender: { seq: 0, items: [] }, receiver: { seq: 0, items: [] } },
     waiters: { sender: [], receiver: [] },
     seen: { sender: 0, receiver: 0 },
+    relay: null,
   };
   rooms.set(code, room);
   schedule(room);
@@ -180,8 +230,9 @@ function liveRoom(code) {
   return room || null;
 }
 
-function pair(room) {
+function pair(room, jid) {
   room.receiverToken = randomToken();
+  room.receiverJid = validJid(jid);
   room.pairedAt = Date.now();
   room.expiresAt = Date.now() + SESSION_TTL_MS;
   schedule(room);
@@ -190,6 +241,16 @@ function pair(room) {
 function authorized(room, role, token) {
   const expected = role === 'sender' ? room.senderToken : room.receiverToken;
   return !!expected && typeof token === 'string' && safeEqual(token, expected);
+}
+
+/** The device that paired is joining again because it never got the answer. */
+function sameJoiner(room, jid) {
+  const j = validJid(jid);
+  return !!(j && room.receiverJid && safeEqual(j, room.receiverJid));
+}
+
+function validJid(jid) {
+  return typeof jid === 'string' && /^[A-Za-z0-9_-]{16,64}$/.test(jid) ? jid : null;
 }
 
 /** Messages for a side go over its WebSocket if it has one, otherwise into its mailbox. */
@@ -204,7 +265,7 @@ function deliver(room, role, msg) {
   waiting.forEach((wake) => wake());
 }
 
-function relay(room, fromRole, msg) {
+function forwardSignal(room, fromRole, msg) {
   if (!msg || typeof msg !== 'object' || SIGNALING_TYPES.indexOf(msg.type) === -1) return;
   if (msg.type === 'offer' && fromRole !== 'sender') return;
   if (msg.type === 'answer' && fromRole !== 'receiver') return;
@@ -214,31 +275,56 @@ function relay(room, fromRole, msg) {
 
 // ── HTTP long polling ─────────────────────────────────────────────
 async function handleHttp(op, body, req, res, cors) {
-  const reply = (status, obj) => sendJson(res, status, obj, cors);
-  if (['create', 'join', 'send', 'poll', 'leave'].indexOf(op) === -1) return reply(404, { error: 'Not found.', code: 'bad-request' });
+  const t0 = Date.now();
+  const reply = (status, obj) => {
+    if (process.env.LOG_HTTP) console.log(`[http] ${op} code=${body.code || (obj && obj.code) || '-'} role=${body.role || '-'} → ${status} ${status >= 400 ? (obj && obj.code) : ''} (${Date.now() - t0} ms)`);
+    return sendJson(res, status, obj, cors);
+  };
+  if (['create', 'join', 'send', 'poll', 'leave', 'rpoll'].indexOf(op) === -1) return reply(404, { error: 'Not found.', code: 'bad-request' });
   if ((op === 'create' || op === 'join') && Number(body.v) !== PROTO) return reply(400, { error: MSG.outdated, code: 'outdated' });
+  if ((op === 'create' || op === 'join') && faults.http > 0) {
+    faults.http--;
+    if (faults.httpSeen++ % 2 === 0) {
+      if (process.env.LOG_HTTP) console.log(`[http] ${op} → dropped (FLAKY_HTTP)`);
+      req.socket.destroy(); // the page sees a network error
+      return undefined;
+    }
+    return reply(503, { error: MSG.retry, code: 'retry' });
+  }
   const now = Date.now();
 
   if (op === 'create') {
     const room = newRoom();
     room.seen.sender = now;
-    return reply(200, { code: room.code, token: room.senderToken, proto: PROTO, expiresAt: room.expiresAt, ice: ICE });
+    return reply(200, { code: room.code, token: room.senderToken, proto: PROTO, expiresAt: room.expiresAt, serverRelay: true, ice: ICE });
   }
 
   const code = String(body.code || '');
   if (!/^\d{6}$/.test(code)) return reply(400, { error: 'That code is not valid.', code: 'bad-code' });
   let room = liveRoom(code);
-  if (!room) return reply(404, { error: MSG.ended, code: 'not-found' });
+  // A session that ended answers normally (not 404), so browsers don't log an error for it.
+  const gone = () => {
+    const e = endedInfo(code);
+    return reply(200, { gone: true, reason: e ? e.reason : 'expired', error: MSG.ended });
+  };
+  if (!room) return op === 'join' ? reply(404, { error: MSG.ended, code: 'not-found' }) : gone();
 
   if (op === 'join') {
     const resuming = !!room.receiverToken;
-    if (resuming && !authorized(room, 'receiver', body.token)) return reply(409, { error: MSG.busy, code: 'busy' });
-    if (!resuming) pair(room);
+    if (resuming && !authorized(room, 'receiver', body.token) && !sameJoiner(room, body.jid)) return reply(409, { error: MSG.busy, code: 'busy' });
+    if (!resuming) pair(room, body.jid);
     room.seen.receiver = now;
+    if (!resuming && faults.joinReply > 0) {
+      faults.joinReply--;
+      if (process.env.LOG_HTTP) console.log('[http] join → paired, answer dropped (LOSE_JOIN_REPLY)');
+      deliver(room, 'sender', { type: 'peer-joined', app: typeof body.app === 'string' ? body.app.slice(0, 24) : null });
+      req.socket.destroy();
+      return undefined;
+    }
     deliver(room, 'sender', resuming
       ? { type: 'peer-joined', resumed: true }
       : { type: 'peer-joined', app: typeof body.app === 'string' ? body.app.slice(0, 24) : null });
-    return reply(200, { token: room.receiverToken, proto: PROTO, peer: online(room, 'sender') > 0, ice: ICE });
+    return reply(200, { token: room.receiverToken, proto: PROTO, peer: online(room, 'sender') > 0, serverRelay: true, ice: ICE });
   }
 
   const role = body.role === 'send' ? 'sender' : body.role === 'recv' ? 'receiver' : null;
@@ -257,7 +343,11 @@ async function handleHttp(op, body, req, res, cors) {
         destroy(room, 'closed');
         return reply(200, { ok: true });
       }
-      relay(room, role, msg);
+      if (msg && msg.type === 'relay-open') {
+        if (role === 'sender') openRelay(room, msg.rid);
+        continue;
+      }
+      forwardSignal(room, role, msg);
     }
     return reply(200, { ok: true });
   }
@@ -265,6 +355,35 @@ async function handleHttp(op, body, req, res, cors) {
   if (op === 'leave') {
     destroy(room, 'closed');
     return reply(200, { ok: true });
+  }
+
+  if (op === 'rpoll') {
+    // The sender may start polling before its "relay-open" message or first upload arrives.
+    const relay = room.relay && room.relay.rid === body.rid ? room.relay : role === 'sender' ? openRelay(room, body.rid) : null;
+    if (!relay) return reply(200, { broken: true, rid: body.rid, reason: 'no relay' });
+    dropConfirmed(relay, role, Number(body.after) || 0);
+    if (!relay.q[role].length && body.wait !== 0) {
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, POLL_WAIT_MS);
+        relay.waiters[role].push(() => { clearTimeout(timer); resolve(); });
+        res.on('close', () => { clearTimeout(timer); resolve(); });
+      });
+      room.seen[role] = Date.now();
+      room = liveRoom(code);
+      if (!room) return gone();
+      if (room.relay !== relay) return reply(200, { broken: true, rid: body.rid, reason: 'relay replaced' });
+    }
+    const parts = [];
+    let size = 0;
+    for (const r of relay.q[role]) {
+      if (parts.length && size + r.length > RELAY_MAX_POLL) break;
+      parts.push(r);
+      size += r.length;
+    }
+    if (res.headersSent || res.writableEnded) return undefined;
+    res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store', ...cors });
+    res.end(Buffer.concat(parts, size));
+    return undefined;
   }
 
   // poll
@@ -283,13 +402,13 @@ async function handleHttp(op, body, req, res, cors) {
     });
     room.seen[role] = Date.now();
     room = liveRoom(code);
-    if (!room) return reply(404, { error: MSG.ended, code: 'not-found' });
+    if (!room) return gone();
   }
   return reply(200, { msgs: room.mail[role].items, peer: online(room, other(role)) > 0 });
 }
 
 // ── WebSocket signaling ───────────────────────────────────────────
-const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE_CHARS * 4 });
+const wss = new WebSocketServer({ noServer: true, maxPayload: RELAY_MAX_UPLOAD + 65536 });
 
 server.on('upgrade', (req, socket, head) => {
   if (NO_WEBSOCKET) {
@@ -312,11 +431,18 @@ wss.on('connection', (ws, req) => {
   const version = Number(url.searchParams.get('v') || 0);
   const code = url.searchParams.get('code');
   const token = url.searchParams.get('token') || '';
+  const jid = url.searchParams.get('jid') || '';
 
   if (version !== PROTO || (role !== 'send' && role !== 'recv')) return reject(ws, MSG.outdated, 'outdated');
   if (code !== null && !/^\d{6}$/.test(code)) return reject(ws, 'That code is not valid.', 'bad-code');
   if (role === 'recv' && !code) return reject(ws, 'Missing code.', 'bad-code');
   if (role === 'send' && code && !token) return reject(ws, 'Missing session token.', 'bad-request');
+
+  if (!token && faults.ws > 0) {
+    faults.ws--;
+    setTimeout(() => ws.terminate(), 50); // opened, then gone before the session started
+    return undefined;
+  }
 
   // New session
   if (role === 'send' && !code) {
@@ -343,15 +469,23 @@ wss.on('connection', (ws, req) => {
     send(ws, { type: 'resumed', code: room.code, paired: !!room.receiverToken, peer: online(room, other(r)) > 0 });
     // Hand over what arrived while it was away (signaling only; presence news is stale by now).
     const box = room.mail[r];
-    for (const item of box.items) if (item.msg && SIGNALING_TYPES.indexOf(item.msg.type) !== -1) send(ws, item.msg);
+    for (const item of box.items) {
+      if (item.msg && (SIGNALING_TYPES.indexOf(item.msg.type) !== -1 || RELAY_NOTICES.indexOf(item.msg.type) !== -1)) send(ws, item.msg);
+    }
     box.items = [];
+    if (room.relay && room.relay.q[r].length) { // relay data it missed while reconnecting
+      const parts = room.relay.q[r];
+      room.relay.q[r] = [];
+      room.relay.qBytes[r] = 0;
+      try { ws.send(Buffer.concat(parts)); } catch (e) { /* ignore */ }
+    }
     if (r === 'receiver') deliver(room, 'sender', { type: 'peer-joined', resumed: true });
     else if (room.receiverToken) deliver(room, 'receiver', { type: 'peer-resumed' });
     return undefined;
   }
 
   if (r !== 'receiver') return reject(ws, 'Bad request.', 'bad-request');
-  if (room.receiverToken) return reject(ws, MSG.busy, 'busy');
+  if (room.receiverToken && !sameJoiner(room, jid)) return reject(ws, MSG.busy, 'busy');
   return attach(ws, room, 'receiver', null);
 });
 
@@ -365,7 +499,7 @@ function attach(ws, room, role, token) {
 }
 
 function onMessage(ws, data, isBinary) {
-  if (isBinary) return;
+  if (isBinary) return relayFromSocket(ws, data);
   const text = data.toString('utf8');
   if (text === 'ping') {
     try { ws.send('pong'); } catch (e) { /* ignore */ }
@@ -387,33 +521,57 @@ function onMessage(ws, data, isBinary) {
   switch (msg.type) {
     case 'create':
       if (ws.role !== 'sender') return send(ws, { type: 'error', message: 'Bad request.' });
-      return send(ws, { type: 'created', code: room.code, token: room.senderToken, proto: PROTO, expiresAt: room.expiresAt, ice: ICE });
+      return send(ws, { type: 'created', code: room.code, token: room.senderToken, proto: PROTO, expiresAt: room.expiresAt, serverRelay: true, ice: ICE });
 
-    case 'join':
+    case 'join': {
       if (ws.role !== 'receiver') return send(ws, { type: 'error', message: 'Bad request.' });
       if (String(msg.code) !== room.code) return send(ws, { type: 'error', message: 'Wrong code.', code: 'bad-code' });
-      if (room.receiverToken && ws.token !== room.receiverToken) {
+      const rejoin = !!room.receiverToken && ws.token !== room.receiverToken && sameJoiner(room, msg.jid);
+      if (room.receiverToken && ws.token !== room.receiverToken && !rejoin) {
         send(ws, { type: 'error', message: MSG.busy, code: 'busy' });
         try { ws.close(4003, 'busy'); } catch (e) { /* ignore */ }
         return undefined;
       }
-      if (!room.receiverToken) {
-        pair(room);
+      const pairing = !room.receiverToken;
+      if (pairing) pair(room, msg.jid);
+      if (ws.token !== room.receiverToken) {
         ws.token = room.receiverToken;
+        if (rejoin) {
+          // The connection that paired is dead or dying: this one replaces it.
+          for (const s of room.sockets) {
+            if (s !== ws && s.role === 'receiver' && s.token === room.receiverToken) {
+              s.replaced = true;
+              try { s.close(4001, 'replaced'); } catch (e) { /* ignore */ }
+            }
+          }
+        }
       }
-      send(ws, { type: 'joined', token: room.receiverToken, proto: PROTO, peer: online(room, 'sender') > 0, ice: ICE });
-      deliver(room, 'sender', { type: 'peer-joined', app: typeof msg.app === 'string' ? msg.app.slice(0, 24) : null });
+      if (pairing && faults.joinReply > 0) {
+        faults.joinReply--;
+        deliver(room, 'sender', { type: 'peer-joined', app: typeof msg.app === 'string' ? msg.app.slice(0, 24) : null });
+        setTimeout(() => ws.terminate(), 20); // paired, but the answer never arrives
+        return undefined;
+      }
+      send(ws, { type: 'joined', token: room.receiverToken, proto: PROTO, peer: online(room, 'sender') > 0, serverRelay: true, ice: ICE });
+      deliver(room, 'sender', rejoin
+        ? { type: 'peer-joined', resumed: true }
+        : { type: 'peer-joined', app: typeof msg.app === 'string' ? msg.app.slice(0, 24) : null });
       return undefined;
+    }
 
     case 'offer':
     case 'answer':
     case 'ice':
       if (ws.role === 'receiver' && (!room.receiverToken || ws.token !== room.receiverToken)) return undefined;
-      relay(room, ws.role, msg);
+      forwardSignal(room, ws.role, msg);
       return undefined;
 
     case 'done':
       destroy(room, 'closed');
+      return undefined;
+
+    case 'relay-open':
+      if (ws.role === 'sender') openRelay(room, msg.rid);
       return undefined;
 
     default:
@@ -450,6 +608,7 @@ function schedule(room) {
 function destroy(room, reason) {
   clearTimeout(room.timer);
   rooms.delete(room.code);
+  ended.set(room.code, { reason, at: Date.now() });
   for (const s of room.sockets) {
     send(s, { type: 'session-expired', reason });
     try { s.close(4002, reason); } catch (e) { /* ignore */ }
@@ -460,6 +619,136 @@ function destroy(room, reason) {
     room.waiters[role] = [];
     waiting.forEach((wake) => wake());
   }
+  wakeRelay(room);
+  room.relay = null;
+}
+
+// ── Server relay (see cloudflare_worker.js for the protocol) ──────
+function openRelay(room, rid) {
+  if (typeof rid !== 'string' || !/^[A-Za-z0-9_-]{8,32}$/.test(rid)) return null;
+  if (room.relay && room.relay.rid === rid) return room.relay;
+  wakeRelay(room);
+  room.relay = {
+    rid,
+    inSeq: { sender: 0, receiver: 0 },
+    q: { sender: [], receiver: [] },
+    qBytes: { sender: 0, receiver: 0 },
+    waiters: { sender: [], receiver: [] },
+  };
+  deliver(room, 'receiver', { type: 'relay-open', rid });
+  return room.relay;
+}
+
+function breakRelay(room, reason) {
+  const rid = room.relay && room.relay.rid;
+  if (process.env.LOG_HTTP) console.log('[relay] stopped: ' + reason);
+  wakeRelay(room);
+  room.relay = null;
+  for (const role of ['sender', 'receiver']) deliver(room, role, { type: 'relay-broken', rid, reason });
+}
+
+function wakeRelay(room, role) {
+  if (!room.relay) return;
+  for (const r of role ? [role] : ['sender', 'receiver']) {
+    const waiting = room.relay.waiters[r];
+    room.relay.waiters[r] = [];
+    waiting.forEach((wake) => wake());
+  }
+}
+
+function relaySockets(room, role) {
+  return [...room.sockets].filter((s) => s.role === role && s.readyState === 1 && (role === 'sender' || s.token === room.receiverToken));
+}
+
+/** Records from one side: skip repeats, pass the rest on. Returns 'ok' or why the relay must stop. */
+function relayIn(room, role, buf) {
+  const relay = room.relay;
+  const fresh = [];
+  let count = 0;
+  let off = 0;
+  while (off < buf.length) {
+    if (buf.length - off < REC_HDR) return 'unreadable data';
+    const seq = buf.readUInt32BE(off);
+    const len = buf.readUInt32BE(off + 5);
+    if (len > buf.length - off - REC_HDR) return 'unreadable data';
+    const rec = buf.subarray(off, off + REC_HDR + len);
+    off += REC_HDR + len;
+    count++;
+    if (seq <= relay.inSeq[role]) continue;
+    if (seq !== relay.inSeq[role] + 1) return 'data missing';
+    relay.inSeq[role] = seq;
+    fresh.push(rec);
+  }
+  if (!fresh.length) return 'ok';
+  const to = other(role);
+  const sockets = relaySockets(room, to);
+  if (sockets.length) {
+    const parts = relay.q[to].concat(fresh);
+    relay.q[to] = [];
+    relay.qBytes[to] = 0;
+    const data = parts.length === count && fresh.length === count ? buf : Buffer.concat(parts);
+    for (const s of sockets) {
+      try { s.send(data); } catch (e) { /* ignore */ }
+    }
+    return 'ok';
+  }
+  for (const rec of fresh) {
+    const copy = Buffer.from(rec);
+    relay.q[to].push(copy);
+    relay.qBytes[to] += copy.length;
+  }
+  if (relay.qBytes[to] > RELAY_MAX_QUEUED) return 'too much data waiting';
+  wakeRelay(room, to);
+  return 'ok';
+}
+
+function dropConfirmed(relay, role, after) {
+  const q = relay.q[role];
+  let n = 0;
+  while (n < q.length && q[n].readUInt32BE(0) <= after) {
+    relay.qBytes[role] -= q[n].length;
+    n++;
+  }
+  if (n) q.splice(0, n);
+}
+
+function relayFromSocket(ws, data) {
+  const room = ws.room;
+  if (!room || !rooms.has(room.code)) return undefined;
+  if (ws.role === 'receiver' && (!room.receiverToken || ws.token !== room.receiverToken)) return undefined;
+  if (!room.relay) return send(ws, { type: 'relay-broken', reason: 'no relay' });
+  const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+  const result = buf.length > RELAY_MAX_UPLOAD ? 'message too large' : relayIn(room, ws.role, buf);
+  if (result !== 'ok') breakRelay(room, result);
+  return undefined;
+}
+
+function relayUpload(code, buf, res, cors) {
+  const reply = (status, obj) => sendJson(res, status, obj, cors);
+  if (!/^\d{6}$/.test(code)) return reply(400, { error: 'That code is not valid.', code: 'bad-code' });
+  const headLen = buf.length >= 4 ? buf.readUInt32BE(0) : -1;
+  if (headLen < 2 || headLen > 4096 || 4 + headLen > buf.length) return reply(400, { error: 'Bad request.', code: 'bad-request' });
+  let head;
+  try { head = JSON.parse(buf.subarray(4, 4 + headLen).toString('utf8')); } catch (e) { head = null; }
+  if (!head || typeof head !== 'object') return reply(400, { error: 'Bad request.', code: 'bad-request' });
+  const room = liveRoom(code);
+  if (!room) {
+    const e = endedInfo(code);
+    return reply(200, { gone: true, reason: e ? e.reason : 'expired', error: MSG.ended });
+  }
+  const role = head.role === 'send' ? 'sender' : head.role === 'recv' ? 'receiver' : null;
+  if (!role || !authorized(room, role, head.token)) return reply(403, { error: MSG.badToken, code: 'bad-token' });
+  room.seen[role] = Date.now();
+  if (!room.relay || room.relay.rid !== head.rid) {
+    // The sender's first upload may arrive before its "relay-open" message.
+    if (role !== 'sender' || !openRelay(room, head.rid)) return reply(200, { broken: true, rid: head.rid, reason: 'no relay' });
+  }
+  const result = relayIn(room, role, buf.subarray(4 + headLen));
+  if (result !== 'ok') {
+    breakRelay(room, result);
+    return reply(200, { broken: true, rid: head.rid, reason: result });
+  }
+  return reply(200, { ok: true, stored: room.relay.inSeq[role] });
 }
 
 function online(room, role) {

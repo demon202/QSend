@@ -29,20 +29,37 @@
  *
  * WebSocket protocol (JSON text frames)
  *   connect   wss://HOST/?v=2&role=send                  → new room
- *             wss://HOST/?v=2&role=recv&code=NNNNNN      → join room
+ *             wss://HOST/?v=2&role=recv&code=NNNNNN&jid=J → join room
  *             …&code=NNNNNN&token=T                      → resume after a drop
- *   client →  {type:"create"} | {type:"join",code} | {type:"offer"|"answer"|"ice",…} | {type:"done"} | "ping"
+ *   client →  {type:"create"} | {type:"join",code,jid} | {type:"offer"|"answer"|"ice",…} | {type:"done"} | "ping"
  *   server →  {type:"created",code,token,ice} | {type:"joined",token,peer,ice} | {type:"resumed",peer}
  *             {type:"peer-joined"} | {type:"peer-disconnected"} | {type:"session-expired"}
  *             {type:"error",message,code} | relayed offer/answer/ice | "pong"
  *
  * HTTP protocol (POST, JSON body sent as text/plain so no CORS preflight is needed)
  *   /h/create {v}                          → {code,token,expiresAt,ice}
- *   /h/join   {v,code[,token]}             → {token,peer,ice}
+ *   /h/join   {v,code[,token][,jid]}       → {token,peer,ice}
  *   /h/send   {code,role,token,msgs:[…]}   → {ok}
  *   /h/poll   {code,role,token,after,wait} → {msgs:[{seq,msg}],peer}   (waits up to 20 s unless wait:0)
  *   /h/leave  {code,role,token}            → {ok}                      (ends the session)
- *   errors    {error,code} with HTTP 4xx
+ *   errors    {error,code} with HTTP 4xx; send/poll/leave on a session that has
+ *             ended answer {gone:true,reason} with HTTP 200; a passing server
+ *             problem answers {error,code:"retry"} (503) and the page retries
+ *
+ * jid: a random id the receiver sends with its join. If the answer to a join
+ * gets lost and the page joins again, the same jid gets the same session back
+ * instead of "another device has already connected".
+ *
+ * Server relay — when the two devices cannot reach each other directly, the
+ * app's end-to-end encrypted frames go through the room instead:
+ *   sender →  {type:"relay-open",rid}            (the receiver is told the same)
+ *   records   [u32 seq][u8 kind][u32 length][payload], numbered 1, 2, 3… per direction
+ *   WebSocket binary messages of records, forwarded to the other side as they come
+ *   /h/rsend?code=N  body [u32 n][{role,token,rid}][records]  → {stored}   (repeats ignored)
+ *   /h/rpoll  {code,role,token,rid,after,wait}  → binary records with seq > after
+ *   problems  {type:"relay-broken",rid,reason} to both sides
+ * Data for a side that polls over HTTPS waits in memory until that side
+ * confirms it (the next poll's "after"); nothing is written to storage.
  */
 
 const PROTO = 2;
@@ -55,53 +72,74 @@ const POLL_WAIT_MS = 20 * 1000;             // how long an HTTP poll waits for n
 const HTTP_PRESENCE_MS = 45 * 1000;         // an HTTP client counts as online this long after a poll
 const MAILBOX_LIMIT = 200;
 const SIGNALING_TYPES = ['offer', 'answer', 'ice'];
+const RELAY_NOTICES = ['relay-open', 'relay-broken'];
+const RELAY_MAX_UPLOAD = 4 * 1024 * 1024;   // largest relay upload or WebSocket message
+const RELAY_MAX_POLL = 4 * 1024 * 1024;     // most relay bytes one poll returns
+const RELAY_MAX_QUEUED = 32 * 1024 * 1024;  // relay bytes waiting for one side (memory is 128 MB)
+const REC_HDR = 9;
 
 const MSG = {
   outdated: 'QSend has been updated. Please reload this page (on a phone: close the tab and open it again) and try once more.',
   ended: 'This code has expired, or the sender closed QSend. Ask for a new code.',
   busy: 'Another device has already connected with this code. Ask the sender for a new one.',
   badToken: 'This session can no longer be resumed. Start a new one.',
+  retry: 'The QSend server is busy for a moment. Please try again.',
 };
 
 // ── Worker entry point ────────────────────────────────────────────
 export default {
   async fetch(request, env) {
-    const url = new URL(request.url);
-    const origin = request.headers.get('Origin');
-    const cors = corsHeaders(origin, env);
-
-    if (request.method === 'OPTIONS') {
-      return new Response(null, {
-        status: 204,
-        headers: { ...cors, 'Access-Control-Allow-Methods': 'GET, POST', 'Access-Control-Allow-Headers': 'Content-Type', 'Access-Control-Max-Age': '86400' },
-      });
+    try {
+      return await handle(request, env);
+    } catch (err) {
+      // Answer with CORS headers, so the page sees a server error it can retry
+      // instead of an opaque "failed to fetch".
+      console.log('request failed:', err && err.message);
+      return json({ error: MSG.retry, code: 'retry' }, 503, corsHeaders(request.headers.get('Origin'), env));
     }
-
-    if (url.pathname === '/health') {
-      return json({ ok: true, proto: PROTO, relay: hasTurn(env), transports: ['websocket', 'http'] }, 200, cors);
-    }
-
-    if (url.pathname === '/ice') {
-      if (!originAllowed(origin, env)) return json({ error: 'origin not allowed' }, 403);
-      return json(await getIceServers(env), 200, cors);
-    }
-
-    if (url.pathname.startsWith('/h/')) {
-      if (!originAllowed(origin, env)) return json({ error: 'This page is not allowed to use this server.', code: 'origin' }, 403, cors);
-      if (request.method !== 'POST') return json({ error: 'Use POST.', code: 'bad-request' }, 405, cors);
-      return routeHttp(request, url, env, cors);
-    }
-
-    if ((request.headers.get('Upgrade') || '').toLowerCase() === 'websocket') {
-      if (!originAllowed(origin, env)) return new Response('Origin not allowed', { status: 403 });
-      return routeSocket(request, url, env);
-    }
-
-    return new Response('QSend signaling server (protocol v2)\n', {
-      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
-    });
   },
 };
+
+async function handle(request, env) {
+  const url = new URL(request.url);
+  const origin = request.headers.get('Origin');
+  const cors = corsHeaders(origin, env);
+
+  if (request.method === 'OPTIONS') {
+    return new Response(null, {
+      status: 204,
+      headers: { ...cors, 'Access-Control-Allow-Methods': 'GET, POST', 'Access-Control-Allow-Headers': 'Content-Type', 'Access-Control-Max-Age': '86400' },
+    });
+  }
+
+  if (url.pathname === '/health') {
+    // "relay": true only when TURN credentials can actually be generated right now.
+    const turn = hasTurn(env) ? await getIceServers(env) : null;
+    const status = { ok: true, proto: PROTO, relay: !!(turn && turn.relay), serverRelay: true, transports: ['websocket', 'http'] };
+    if (turn && !turn.relay) status.relayError = turn.error || 'unknown error';
+    return json(status, 200, cors);
+  }
+
+  if (url.pathname === '/ice') {
+    if (!originAllowed(origin, env)) return json({ error: 'origin not allowed' }, 403);
+    return json(await clientIce(env), 200, cors);
+  }
+
+  if (url.pathname.startsWith('/h/')) {
+    if (!originAllowed(origin, env)) return json({ error: 'This page is not allowed to use this server.', code: 'origin' }, 403, cors);
+    if (request.method !== 'POST') return json({ error: 'Use POST.', code: 'bad-request' }, 405, cors);
+    return routeHttp(request, url, env, cors);
+  }
+
+  if ((request.headers.get('Upgrade') || '').toLowerCase() === 'websocket') {
+    if (!originAllowed(origin, env)) return new Response('Origin not allowed', { status: 403 });
+    return routeSocket(request, url, env);
+  }
+
+  return new Response('QSend signaling server (protocol v2)\n', {
+    headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+  });
+}
 
 function roomStub(env, code) {
   return env.SESSIONS.get(env.SESSIONS.idFromName('room:' + code));
@@ -112,6 +150,7 @@ async function routeSocket(request, url, env) {
   const version = Number(url.searchParams.get('v') || 0);
   const code = url.searchParams.get('code');
   const token = url.searchParams.get('token') || '';
+  const jid = url.searchParams.get('jid') || '';
 
   // Browsers still running a pre-v2 copy of the app connect without ?v=2.
   // Tell them to reload instead of failing in a confusing way.
@@ -125,25 +164,44 @@ async function routeSocket(request, url, env) {
     target.searchParams.set('role', role);
     target.searchParams.set('code', roomCode);
     if (token) target.searchParams.set('token', token);
+    if (jid) target.searchParams.set('jid', jid);
     const headers = new Headers(request.headers);
     if (creating) headers.set('X-QSend-Create', '1');
     return roomStub(env, roomCode).fetch(new Request(target.toString(), { headers }));
   };
 
-  if (role === 'send' && !code) {
-    // New session: pick random codes until we find a free room.
-    for (let attempt = 0; attempt < 12; attempt++) {
-      const res = await forward(randomCode(), true);
-      if (res.status !== 409) return res;
+  try {
+    if (role === 'send' && !code) {
+      // New session: pick random codes until we find a free room.
+      for (let attempt = 0; attempt < 12; attempt++) {
+        const res = await forward(randomCode(), true);
+        if (res.status !== 409) return res;
+      }
+      return rejectSocket(MSG.retry, 'retry');
     }
-    return rejectSocket('The server is busy. Please try again.', 'busy');
+    return await forward(code, false);
+  } catch (err) {
+    // Durable Objects can briefly fail (e.g. while a new version deploys).
+    console.log('room unavailable:', err && err.message);
+    return rejectSocket(MSG.retry, 'retry');
   }
-  return forward(code, false);
 }
 
 async function routeHttp(request, url, env, cors) {
   const op = url.pathname.slice(3);
-  if (['create', 'join', 'send', 'poll', 'leave'].indexOf(op) === -1) return json({ error: 'Not found.', code: 'bad-request' }, 404, cors);
+  if (['create', 'join', 'send', 'poll', 'leave', 'rsend', 'rpoll'].indexOf(op) === -1) return json({ error: 'Not found.', code: 'bad-request' }, 404, cors);
+  if (op === 'rsend') {
+    // Relay data: binary body, room code in the address, streamed to the room as is.
+    const code = url.searchParams.get('code') || '';
+    if (!/^\d{6}$/.test(code)) return json({ error: 'That code is not valid.', code: 'bad-code' }, 400, cors);
+    if (Number(request.headers.get('Content-Length') || 0) > RELAY_MAX_UPLOAD + 65536) return json({ error: 'Request too large.', code: 'bad-request' }, 413, cors);
+    try {
+      return withCors(await roomStub(env, code).fetch(new Request('https://room.internal/h/rsend?code=' + code, { method: 'POST', body: request.body })), cors);
+    } catch (err) {
+      console.log('room unavailable:', err && err.message);
+      return json({ error: MSG.retry, code: 'retry' }, 503, cors);
+    }
+  }
   const text = await request.text();
   if (text.length > MAX_HTTP_BODY) return json({ error: 'Request too large.', code: 'bad-request' }, 413, cors);
   let body;
@@ -157,16 +215,21 @@ async function routeHttp(request, url, env, cors) {
     body: text,
   }));
 
-  if (op === 'create') {
-    for (let attempt = 0; attempt < 12; attempt++) {
-      const res = await call(randomCode(), true);
-      if (res.status !== 409) return withCors(res, cors);
+  try {
+    if (op === 'create') {
+      for (let attempt = 0; attempt < 12; attempt++) {
+        const res = await call(randomCode(), true);
+        if (res.status !== 409) return withCors(res, cors);
+      }
+      return json({ error: MSG.retry, code: 'retry' }, 503, cors);
     }
-    return json({ error: 'The server is busy. Please try again.', code: 'busy' }, 503, cors);
+    const code = String(body.code || '');
+    if (!/^\d{6}$/.test(code)) return json({ error: 'That code is not valid.', code: 'bad-code' }, 400, cors);
+    return withCors(await call(code, false), cors);
+  } catch (err) {
+    console.log('room unavailable:', err && err.message);
+    return json({ error: MSG.retry, code: 'retry' }, 503, cors);
   }
-  const code = String(body.code || '');
-  if (!/^\d{6}$/.test(code)) return json({ error: 'That code is not valid.', code: 'bad-code' }, 400, cors);
-  return withCors(await call(code, false), cors);
 }
 
 // ── Durable Object: one instance per room ─────────────────────────
@@ -180,6 +243,8 @@ export class SessionStore {
     this.mail = {};        // role → { seq, items: [{ seq, msg }] }, cached from storage
     this.waiters = { sender: [], receiver: [] };
     this.seen = { sender: 0, receiver: 0 }; // last HTTP request per role
+    this.endedReason = null;                // why the room ended (kept in memory only)
+    this.relay = null;                      // server relay state (memory only, see relayState)
     try {
       ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
     } catch (e) { /* older runtimes: pings just wake the object */ }
@@ -216,8 +281,9 @@ export class SessionStore {
     };
   }
 
-  async pair(room) {
+  async pair(room, jid) {
     room.receiverToken = randomToken();
+    room.receiverJid = validJid(jid);
     room.pairedAt = Date.now();
     room.expiresAt = Date.now() + SESSION_TTL_MS;
     await this.putRoom(room);
@@ -238,7 +304,7 @@ export class SessionStore {
   }
 
   /** offer/answer/ice from one side to the other. */
-  async relay(fromRole, msg, room) {
+  async forwardSignal(fromRole, msg, room) {
     if (!msg || typeof msg !== 'object' || SIGNALING_TYPES.indexOf(msg.type) === -1) return;
     if (msg.type === 'offer' && fromRole !== 'sender') return;
     if (msg.type === 'answer' && fromRole !== 'receiver') return;
@@ -251,6 +317,12 @@ export class SessionStore {
     return !!expected && typeof token === 'string' && safeEqual(token, expected);
   }
 
+  /** The device that paired is joining again because it never got the answer. */
+  sameJoiner(room, jid) {
+    const j = validJid(jid);
+    return !!(j && room.receiverJid && safeEqual(j, room.receiverJid));
+  }
+
   // ── WebSocket connections ───────────────────────────────────────
 
   async fetch(request) {
@@ -260,6 +332,7 @@ export class SessionStore {
     const role = url.searchParams.get('role') === 'send' ? 'sender' : 'receiver';
     const code = url.searchParams.get('code');
     const token = url.searchParams.get('token');
+    const jid = url.searchParams.get('jid');
     const creating = request.headers.get('X-QSend-Create') === '1';
     const now = Date.now();
 
@@ -288,14 +361,14 @@ export class SessionStore {
       await this.armAlarm(room);
       // Hand over what arrived while it was away (signaling only; presence news is stale by now).
       const box = await this.getMail(role);
-      const pending = box.items.filter((i) => i.msg && SIGNALING_TYPES.indexOf(i.msg.type) !== -1).map((i) => i.msg);
+      const pending = box.items.filter((i) => i.msg && (SIGNALING_TYPES.indexOf(i.msg.type) !== -1 || RELAY_NOTICES.indexOf(i.msg.type) !== -1)).map((i) => i.msg);
       if (box.items.length) await this.putMail(role, { seq: box.seq, items: [] });
       const response = this.acceptSocket(role, { token }, [{
         type: 'resumed',
         code: room.code,
         paired: !!room.receiverToken,
         peer: this.online(other(role), room) > 0,
-      }].concat(pending), true);
+      }].concat(pending), true, this.takeRelayQueue(role, room));
       if (role === 'receiver') await this.deliver('sender', { type: 'peer-joined', resumed: true }, room);
       else if (room.receiverToken) await this.deliver('receiver', { type: 'peer-resumed' }, room);
       return response;
@@ -303,11 +376,11 @@ export class SessionStore {
 
     // 3) A receiver joins with the code. It becomes "the" receiver when it sends {type:"join"}.
     if (role !== 'receiver') return rejectSocket('Bad request.', 'bad-request');
-    if (room.receiverToken) return rejectSocket(MSG.busy, 'busy');
+    if (room.receiverToken && !this.sameJoiner(room, jid)) return rejectSocket(MSG.busy, 'busy');
     return this.acceptSocket('receiver', { token: null });
   }
 
-  acceptSocket(role, attachment, firstMessages, replaceExisting) {
+  acceptSocket(role, attachment, firstMessages, replaceExisting, firstBinary) {
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
     this.ctx.acceptWebSocket(server, [role]);
@@ -322,11 +395,12 @@ export class SessionStore {
       }
     }
     for (const m of firstMessages || []) server.send(JSON.stringify(m));
+    if (firstBinary) server.send(firstBinary);
     return new Response(null, { status: 101, webSocket: client });
   }
 
   async webSocketMessage(ws, message) {
-    if (typeof message !== 'string') return;
+    if (typeof message !== 'string') return this.relayFromSocket(ws, message);
     if (message.length > MAX_MESSAGE_CHARS) return send(ws, { type: 'error', message: 'Message too large.' });
     let msg;
     try { msg = JSON.parse(message); } catch (e) { return; }
@@ -344,22 +418,33 @@ export class SessionStore {
     switch (msg.type) {
       case 'create':
         if (att.role !== 'sender') return send(ws, { type: 'error', message: 'Bad request.' });
-        return send(ws, { type: 'created', code: room.code, token: room.senderToken, proto: PROTO, expiresAt: room.expiresAt, ice: await getIceServers(this.env) });
+        return send(ws, { type: 'created', code: room.code, token: room.senderToken, proto: PROTO, expiresAt: room.expiresAt, serverRelay: true, ice: await clientIce(this.env) });
 
       case 'join': {
         if (att.role !== 'receiver') return send(ws, { type: 'error', message: 'Bad request.' });
         if (String(msg.code) !== room.code) return send(ws, { type: 'error', message: 'Wrong code.', code: 'bad-code' });
-        if (room.receiverToken && att.token !== room.receiverToken) {
+        const rejoin = !!room.receiverToken && att.token !== room.receiverToken && this.sameJoiner(room, msg.jid);
+        if (room.receiverToken && att.token !== room.receiverToken && !rejoin) {
           send(ws, { type: 'error', message: MSG.busy, code: 'busy' });
           try { ws.close(4003, 'busy'); } catch (e) { /* ignore */ }
           return;
         }
-        if (!room.receiverToken) {
-          await this.pair(room);
+        if (!room.receiverToken) await this.pair(room, msg.jid);
+        if (att.token !== room.receiverToken) {
           ws.serializeAttachment({ ...att, token: room.receiverToken });
+          if (rejoin) {
+            // The connection that paired is dead or dying: this one replaces it.
+            for (const old of this.ctx.getWebSockets('receiver')) {
+              if (old !== ws && attachmentOf(old).token === room.receiverToken) {
+                try { old.close(4001, 'replaced'); } catch (e) { /* already gone */ }
+              }
+            }
+          }
         }
-        send(ws, { type: 'joined', token: room.receiverToken, proto: PROTO, peer: this.online('sender', room) > 0, ice: await getIceServers(this.env) });
-        await this.deliver('sender', { type: 'peer-joined', app: typeof msg.app === 'string' ? msg.app.slice(0, 24) : null }, room);
+        send(ws, { type: 'joined', token: room.receiverToken, proto: PROTO, peer: this.online('sender', room) > 0, serverRelay: true, ice: await clientIce(this.env) });
+        await this.deliver('sender', rejoin
+          ? { type: 'peer-joined', resumed: true }
+          : { type: 'peer-joined', app: typeof msg.app === 'string' ? msg.app.slice(0, 24) : null }, room);
         return;
       }
 
@@ -367,11 +452,15 @@ export class SessionStore {
       case 'answer':
       case 'ice':
         if (att.role === 'receiver' && (!room.receiverToken || att.token !== room.receiverToken)) return;
-        await this.relay(att.role, msg, room);
+        await this.forwardSignal(att.role, msg, room);
         return;
 
       case 'done':
         await this.destroy('closed');
+        return;
+
+      case 'relay-open':
+        if (att.role === 'sender') await this.openRelay(room, msg.rid);
         return;
 
       default:
@@ -417,6 +506,7 @@ export class SessionStore {
   // ── HTTP long polling ───────────────────────────────────────────
 
   async http(op, url, request) {
+    if (op === 'rsend') return this.relayUpload(request);
     let body = {};
     try { body = (await request.json()) || {}; } catch (e) { body = {}; }
     const now = Date.now();
@@ -432,20 +522,22 @@ export class SessionStore {
       await this.putRoom(room);
       await this.armAlarm(room);
       this.seen.sender = now;
-      return json({ code: room.code, token: room.senderToken, proto: PROTO, expiresAt: room.expiresAt, ice: await getIceServers(this.env) });
+      return json({ code: room.code, token: room.senderToken, proto: PROTO, expiresAt: room.expiresAt, serverRelay: true, ice: await clientIce(this.env) });
     }
 
-    if (!room) return json({ error: MSG.ended, code: 'not-found' }, 404);
+    // A session that ended answers normally (not 404), so browsers don't log an error for it.
+    const gone = () => json({ gone: true, reason: this.endedReason || 'expired', error: MSG.ended });
+    if (!room) return op === 'join' ? json({ error: MSG.ended, code: 'not-found' }, 404) : gone();
 
     if (op === 'join') {
       const resuming = !!room.receiverToken;
-      if (resuming && !this.authorized(room, 'receiver', body.token)) return json({ error: MSG.busy, code: 'busy' }, 409);
-      if (!resuming) await this.pair(room);
+      if (resuming && !this.authorized(room, 'receiver', body.token) && !this.sameJoiner(room, body.jid)) return json({ error: MSG.busy, code: 'busy' }, 409);
+      if (!resuming) await this.pair(room, body.jid);
       this.seen.receiver = now;
       await this.deliver('sender', resuming
         ? { type: 'peer-joined', resumed: true }
         : { type: 'peer-joined', app: typeof body.app === 'string' ? body.app.slice(0, 24) : null }, room);
-      return json({ token: room.receiverToken, proto: PROTO, peer: this.online('sender', room) > 0, ice: await getIceServers(this.env) });
+      return json({ token: room.receiverToken, proto: PROTO, peer: this.online('sender', room) > 0, serverRelay: true, ice: await clientIce(this.env) });
     }
 
     const role = body.role === 'send' ? 'sender' : body.role === 'recv' ? 'receiver' : null;
@@ -465,7 +557,11 @@ export class SessionStore {
           await this.destroy('closed');
           return json({ ok: true });
         }
-        await this.relay(role, msg, room);
+        if (msg && msg.type === 'relay-open') {
+          if (role === 'sender') await this.openRelay(room, msg.rid);
+          continue;
+        }
+        await this.forwardSignal(role, msg, room);
       }
       return json({ ok: true });
     }
@@ -494,13 +590,198 @@ export class SessionStore {
         });
         this.seen[role] = Date.now();
         room = await this.getRoom();
-        if (!room) return json({ error: MSG.ended, code: 'not-found' }, 404);
+        if (!room) return gone();
         box = await this.getMail(role);
       }
       return json({ msgs: box.items, peer: this.online(other(role), room) > 0 });
     }
 
+    if (op === 'rpoll') {
+      let relay = this.relayState(room);
+      if (!relay || relay.rid !== body.rid) {
+        // The sender may start polling before its "relay-open" message or first upload arrives.
+        relay = role === 'sender' ? await this.openRelay(room, body.rid) : null;
+        if (!relay) return json({ broken: true, rid: body.rid, reason: 'no relay' });
+      }
+      const after = Number(body.after) || 0;
+      this.dropConfirmed(relay, role, after);
+      if (!relay.q[role].length && body.wait !== 0) {
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, POLL_WAIT_MS);
+          relay.waiters[role].push(() => { clearTimeout(timer); resolve(); });
+        });
+        this.seen[role] = Date.now();
+        room = await this.getRoom();
+        if (!room) return gone();
+        if (this.relay !== relay) return json({ broken: true, rid: body.rid, reason: 'relay replaced' });
+        relay = this.relay;
+      }
+      const parts = [];
+      let size = 0;
+      for (const r of relay.q[role]) {
+        if (parts.length && size + r.length > RELAY_MAX_POLL) break;
+        parts.push(r);
+        size += r.length;
+      }
+      return new Response(joinBytes(parts, size), { headers: { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store' } });
+    }
+
     return json({ error: 'Unknown request.', code: 'bad-request' }, 400);
+  }
+
+  // ── Server relay ────────────────────────────────────────────────
+
+  /** The room's relay, rebuilt (with unknown sequence numbers) if this object was evicted meanwhile. */
+  relayState(room) {
+    if (!room || !room.relayRid) return null;
+    if (!this.relay || this.relay.rid !== room.relayRid) this.relay = newRelay(room.relayRid, null);
+    return this.relay;
+  }
+
+  async openRelay(room, rid) {
+    if (!validRid(rid)) return null;
+    if (room.relayRid === rid) return this.relayState(room);
+    this.wakeRelay();
+    room.relayRid = rid;
+    await this.putRoom(room);
+    this.relay = newRelay(rid, 0);
+    await this.deliver('receiver', { type: 'relay-open', rid }, room);
+    return this.relay;
+  }
+
+  async breakRelay(room, reason) {
+    const rid = this.relay ? this.relay.rid : room && room.relayRid;
+    console.log('relay stopped:', reason);
+    this.wakeRelay();
+    this.relay = null;
+    if (room && room.relayRid) {
+      room.relayRid = null;
+      await this.putRoom(room);
+    }
+    if (room) for (const role of ['sender', 'receiver']) await this.deliver(role, { type: 'relay-broken', rid, reason }, room);
+  }
+
+  wakeRelay(role) {
+    if (!this.relay) return;
+    for (const r of role ? [role] : ['sender', 'receiver']) {
+      const waiting = this.relay.waiters[r];
+      this.relay.waiters[r] = [];
+      waiting.forEach((wake) => wake());
+    }
+  }
+
+  relaySockets(role, room) {
+    return this.ctx.getWebSockets(role).filter((s) => isOpen(s) && (role === 'sender' || (room.receiverToken && attachmentOf(s).token === room.receiverToken)));
+  }
+
+  /**
+   * Records from one side: repeats (a retried upload) are skipped, the rest go
+   * to the other side's WebSocket, or wait for its next poll. Returns 'ok' or
+   * why the relay can't continue.
+   */
+  relayIn(role, bytes, relay, room) {
+    let recs;
+    try { recs = splitRecords(bytes); } catch (e) { return 'unreadable data'; }
+    const fresh = [];
+    for (const r of recs) {
+      const last = relay.inSeq[role];
+      if (last !== null && r.seq <= last) continue;
+      if (last !== null && r.seq !== last + 1) return 'data missing';
+      relay.inSeq[role] = r.seq;
+      fresh.push(r.bytes);
+    }
+    if (!fresh.length) return 'ok';
+    const to = other(role);
+    const sockets = this.relaySockets(to, room);
+    if (sockets.length) {
+      const queued = relay.q[to];
+      const parts = queued.concat(fresh);
+      relay.q[to] = [];
+      relay.qBytes[to] = 0;
+      const data = !queued.length && fresh.length === recs.length ? bytes : joinBytes(parts, parts.reduce((a, p) => a + p.length, 0));
+      for (const s of sockets) {
+        try { s.send(data); } catch (e) { /* closing */ }
+      }
+      return 'ok';
+    }
+    for (const r of fresh) {
+      const copy = r.slice();
+      relay.q[to].push(copy);
+      relay.qBytes[to] += copy.length;
+    }
+    if (relay.qBytes[to] > RELAY_MAX_QUEUED) return 'too much data waiting';
+    this.wakeRelay(to);
+    return 'ok';
+  }
+
+  /** Records a WebSocket client missed while it was reconnecting (sent right after it is back). */
+  takeRelayQueue(role, room) {
+    const relay = this.relayState(room);
+    if (!relay || !relay.q[role].length) return null;
+    const parts = relay.q[role];
+    relay.q[role] = [];
+    relay.qBytes[role] = 0;
+    return joinBytes(parts, parts.reduce((a, p) => a + p.length, 0));
+  }
+
+  dropConfirmed(relay, role, after) {
+    const q = relay.q[role];
+    let n = 0;
+    while (n < q.length && recSeq(q[n]) <= after) {
+      relay.qBytes[role] -= q[n].length;
+      n++;
+    }
+    if (n) q.splice(0, n);
+  }
+
+  async relayFromSocket(ws, message) {
+    const att = attachmentOf(ws);
+    const room = await this.getRoom();
+    if (!room || Date.now() >= room.expiresAt) {
+      send(ws, { type: 'session-expired', reason: 'expired' });
+      try { ws.close(4002, 'expired'); } catch (e) { /* ignore */ }
+      if (room) await this.destroy('expired');
+      return;
+    }
+    if (!att.role || (att.role === 'receiver' && (!room.receiverToken || att.token !== room.receiverToken))) return;
+    const relay = this.relayState(room);
+    if (!relay) {
+      send(ws, { type: 'relay-broken', reason: 'no relay' });
+      return;
+    }
+    const bytes = new Uint8Array(message);
+    const result = bytes.length > RELAY_MAX_UPLOAD ? 'message too large' : this.relayIn(att.role, bytes, relay, room);
+    if (result !== 'ok') await this.breakRelay(room, result);
+  }
+
+  async relayUpload(request) {
+    const buf = new Uint8Array(await request.arrayBuffer());
+    if (buf.length > RELAY_MAX_UPLOAD + 65536) return json({ error: 'Request too large.', code: 'bad-request' }, 413);
+    const headLen = buf.length >= 4 ? new DataView(buf.buffer, buf.byteOffset, buf.byteLength).getUint32(0) : -1;
+    if (headLen < 2 || headLen > 4096 || 4 + headLen > buf.length) return json({ error: 'Bad request.', code: 'bad-request' }, 400);
+    let head;
+    try { head = JSON.parse(new TextDecoder().decode(buf.subarray(4, 4 + headLen))); } catch (e) { head = null; }
+    if (!head || typeof head !== 'object') return json({ error: 'Bad request.', code: 'bad-request' }, 400);
+    const room = await this.getRoom();
+    if (!room || Date.now() >= room.expiresAt) {
+      if (room) await this.destroy('expired');
+      return json({ gone: true, reason: this.endedReason || 'expired', error: MSG.ended });
+    }
+    const role = head.role === 'send' ? 'sender' : head.role === 'recv' ? 'receiver' : null;
+    if (!role || !this.authorized(room, role, head.token)) return json({ error: MSG.badToken, code: 'bad-token' }, 403);
+    this.seen[role] = Date.now();
+    let relay = this.relayState(room);
+    if (!relay || relay.rid !== head.rid) {
+      // The sender's first upload may arrive before its "relay-open" message.
+      relay = role === 'sender' ? await this.openRelay(room, head.rid) : null;
+      if (!relay) return json({ broken: true, rid: head.rid, reason: 'no relay' });
+    }
+    const result = this.relayIn(role, buf.subarray(4 + headLen), relay, room);
+    if (result !== 'ok') {
+      await this.breakRelay(room, result);
+      return json({ broken: true, rid: head.rid, reason: result });
+    }
+    return json({ ok: true, stored: relay.inSeq[role] || 0 });
   }
 
   // ── Presence, expiry ────────────────────────────────────────────
@@ -550,8 +831,11 @@ export class SessionStore {
       try { s.send(JSON.stringify({ type: 'session-expired', reason })); } catch (e) { /* ignore */ }
       try { s.close(4002, reason); } catch (e) { /* ignore */ }
     }
+    this.wakeRelay();
+    this.relay = null;
     this.room = null;
     this.mail = {};
+    this.endedReason = reason;
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();
     for (const role of ['sender', 'receiver']) {
@@ -575,21 +859,92 @@ async function getIceServers(env) {
       method: 'POST',
       headers: { Authorization: `Bearer ${env.TURN_KEY_API_TOKEN}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ ttl: 4 * 60 * 60 }),
+      signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(4000) : undefined,
     });
     if (!res.ok) throw new Error(`TURN API returned ${res.status}`);
     const data = await res.json();
-    const iceServers = (data.iceServers || [])
-      .map((s) => ({ ...s, urls: (Array.isArray(s.urls) ? s.urls : [s.urls]).filter((u) => typeof u === 'string' && !/:53(\?|$)/.test(u)) }))
-      .filter((s) => s.urls.length);
-    if (!iceServers.length) throw new Error('TURN API returned no servers');
+    const iceServers = trimIceServers(data.iceServers);
+    if (!iceServers.some((s) => s.urls.some((u) => /^turns?:/.test(u)))) throw new Error('TURN API returned no relay servers');
     return { iceServers, relay: true };
   } catch (err) {
     console.log('TURN credentials unavailable:', err && err.message);
-    return stunOnly;
+    return { ...stunOnly, error: String((err && err.message) || err) };
   }
 }
 
+/** ICE settings for a page (without the internal error text). */
+async function clientIce(env) {
+  const { error, ...ice } = await getIceServers(env);
+  return ice;
+}
+
+/**
+ * Cloudflare offers each relay on several ports. Browsers try every URL they
+ * are given (Firefox warns about five or more), so keep one of each kind:
+ * STUN, TURN over UDP and TCP on 3478, and TURN over TLS on 443 for networks
+ * that only let web traffic out. Port 53 is dropped: browsers block it.
+ */
+function trimIceServers(list) {
+  const keep = [/^stun:[^?]+:3478$/, /^turn:[^?]+:3478\?transport=udp$/, /^turn:[^?]+:3478\?transport=tcp$/, /^turns:[^?]+:443\?transport=tcp$/];
+  const servers = (Array.isArray(list) ? list : [list])
+    .filter((s) => s && s.urls)
+    .map((s) => ({ ...s, urls: (Array.isArray(s.urls) ? s.urls : [s.urls]).filter((u) => typeof u === 'string' && !/:53(\?|$)/.test(u)) }))
+    .filter((s) => s.urls.length);
+  const trimmed = servers
+    .map((s) => ({ ...s, urls: s.urls.filter((u) => keep.some((re) => re.test(u))) }))
+    .filter((s) => s.urls.length);
+  // If Cloudflare ever changes its URLs, use what it sent rather than nothing.
+  return trimmed.some((s) => s.urls.some((u) => /^turns?:/.test(u))) ? trimmed : servers;
+}
+
 // ── Helpers ───────────────────────────────────────────────────────
+function newRelay(rid, startSeq) {
+  return {
+    rid,
+    inSeq: { sender: startSeq, receiver: startSeq }, // last record taken from each side (null: unknown)
+    q: { sender: [], receiver: [] },                 // records waiting for that side's poll
+    qBytes: { sender: 0, receiver: 0 },
+    waiters: { sender: [], receiver: [] },
+  };
+}
+
+function validRid(rid) {
+  return typeof rid === 'string' && /^[A-Za-z0-9_-]{8,32}$/.test(rid);
+}
+
+/** [{seq, bytes}] for each record (bytes include the 9-byte header). */
+function splitRecords(u8) {
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const out = [];
+  let off = 0;
+  while (off < u8.length) {
+    if (u8.length - off < REC_HDR) throw new Error('truncated');
+    const len = dv.getUint32(off + 5);
+    if (len > u8.length - off - REC_HDR) throw new Error('truncated');
+    out.push({ seq: dv.getUint32(off), bytes: u8.subarray(off, off + REC_HDR + len) });
+    off += REC_HDR + len;
+  }
+  return out;
+}
+
+function recSeq(rec) {
+  return new DataView(rec.buffer, rec.byteOffset, rec.byteLength).getUint32(0);
+}
+
+function joinBytes(parts, size) {
+  const out = new Uint8Array(size);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+}
+
+function validJid(jid) {
+  return typeof jid === 'string' && /^[A-Za-z0-9_-]{16,64}$/.test(jid) ? jid : null;
+}
+
 function other(role) {
   return role === 'sender' ? 'receiver' : 'sender';
 }

@@ -33,15 +33,16 @@ Open QSend on the receiving device and type the 6-digit code. Both screens then 
    Sender browser                                         Receiver browser
   ┌──────────────┐  WebRTC data channel (DTLS)           ┌──────────────┐
   │   QSend      │ ═══ AES-256-GCM encrypted frames ═══▶ │   QSend      │
-  └──────┬───────┘   direct, or via TURN relay if needed └──────┬───────┘
+  └──────┬───────┘          direct whenever possible      └──────┬───────┘
          │                                                      │
          └──── WebSocket ──▶  signaling server  ◀── WebSocket ──┘
                      (Cloudflare Worker + Durable Objects)
-                introduces the devices; never sees file data
+          introduces the devices; if they can't connect directly,
+          carries the same encrypted frames (never sees file contents)
 ```
 
 1. **Signaling** — the sender opens a WebSocket to the signaling server and gets a room with a 6-digit code. The receiver joins the room with the code. The server only relays the WebRTC connection setup (SDP offer/answer and ICE candidates) between the two. Each room is its own Durable Object; phones that drop the socket when the screen turns off reconnect with a resume token. Where a WebSocket cannot be opened (some antivirus web shields, proxies and network setups break them), the app automatically uses plain HTTPS requests to the same server instead — both devices still end up in the same room.
-2. **Peer-to-peer connection** — the browsers open a WebRTC data channel directly to each other (on the same Wi-Fi this stays inside your network). If a direct path is impossible (strict NAT, mobile data, corporate networks) and a TURN relay is configured, traffic is relayed — still end-to-end encrypted.
+2. **Peer-to-peer connection** — the browsers open a WebRTC data channel directly to each other (on the same Wi-Fi this stays inside your network). If no direct path comes up within 10 seconds (strict NATs, mobile data, routers that keep devices apart, corporate networks), the sender switches to the **server relay**: the same encrypted frames travel through the signaling server instead, over its WebSocket or HTTPS. This is slower than a direct connection but works on practically any network, and costs nothing on Cloudflare's free plan. (An optional TURN relay can be configured as well, see below.)
 3. **Key exchange** — over the data channel the devices run an ECDH P-256 key exchange with a commitment, derive keys with HKDF-SHA-256 and confirm them before any file data is sent.
 4. **Transfer** — files are read in 1 MiB blocks and sent as 16–64 KiB AES-256-GCM frames with counter nonces (a reordered, replayed or modified frame fails to decrypt). Flow control keeps memory use bounded; the receiver acknowledges progress and confirms each file, and its size is verified before the file is offered for saving.
 
@@ -49,10 +50,10 @@ Open QSend on the receiving device and type the 6-digit code. Both screens then 
 
 | | |
 |---|---|
-| **File contents, names, sizes** | Encrypted end to end (AES-256-GCM). The signaling server and any TURN relay only ever see encrypted traffic. |
+| **File contents, names, sizes** | Encrypted end to end (AES-256-GCM). The signaling server (also when it relays a transfer) and any TURN relay only ever see encrypted traffic. |
 | **Who you are connected to — link / QR** | The link contains a 128-bit secret after `#`, which browsers never send to any server. It is mixed into the key derivation, so a device that doesn't have the link cannot decrypt anything, and a tampered connection fails instead of leaking data. QSend removes the secret from the address bar after opening it. |
 | **Who you are connected to — typed code** | The two devices show 4 symbols derived from the key exchange (24 bits, protected by a commitment so an attacker can't search for a match). Both people confirm they match before anything is sent. |
-| **What the signaling server can see** | The 6-digit code, both devices' IP addresses and network candidates, timing, and the QSend version. Not file names, not sizes, not contents, not keys. |
+| **What the signaling server can see** | The 6-digit code, both devices' IP addresses and network candidates, timing, and the QSend version — and when it relays a transfer, how much encrypted data passes and when (so roughly how big the files are). Not file names, not contents, not keys. |
 | **What QSend does not protect against** | A compromised device or browser; someone who gets hold of the link while it is valid (treat it like a password for 15 minutes); skipping the symbol comparison when using a typed code; and — as with any website — whoever controls the hosting of the page itself (GitHub Pages / this repository). |
 
 No cookies, no analytics, no third-party scripts or fonts: everything is served from this repository. The page sets a strict Content-Security-Policy.
@@ -60,8 +61,10 @@ No cookies, no analytics, no third-party scripts or fonts: everything is served 
 ## Troubleshooting
 
 * **"The other device is running an old, cached copy of QSend."** Reload QSend on that device (on a phone close the tab and open the link again). The version is shown at the bottom of the page — both devices should show the same one.
-* **"Could not reach the QSend server".** Check the internet connection. QSend tries a WebSocket first and then plain HTTPS; if both fail, a firewall, proxy or content blocker is blocking `qsend-signal.qsend-test.workers.dev` — allow it.
-* **Stuck on "Connecting…" / "could not reach each other directly".** Some networks block peer-to-peer connections (guest or office Wi-Fi, some mobile networks, VPNs). Put both devices on the same Wi-Fi and turn VPNs off — or configure the TURN relay (below), which makes connections work on practically every network.
+* **"Could not reach the QSend server".** Check the internet connection. QSend tries a WebSocket first and then plain HTTPS, and retries a few times; if it still fails, a firewall, proxy or content blocker is blocking `qsend-signal.qsend-test.workers.dev` — allow it.
+* **"Connected · via QSend server" and slower than usual.** The two devices couldn't reach each other directly, so the transfer goes through the server relay (still end-to-end encrypted). Putting both devices on the same Wi-Fi without a VPN usually gives a direct connection again. In Brave, check that *Settings → Privacy and security → WebRTC IP handling policy* is *Default* — other settings hide the addresses a direct connection needs.
+* **"The two devices could not reach each other directly".** Only shown when the server relay isn't available — usually because the other device runs an older, cached QSend. Reload QSend on both devices (the version is at the bottom of the page).
+* **Testing the relays.** `https://qsend-signal.qsend-test.workers.dev/health` shows `"serverRelay": true`, and `"relay"` for the optional TURN relay. Opening the sending page as `https://demon202.github.io/QSend/?ice=relay` rules out direct connections: with TURN configured the badge says *Connected · via relay*, without it the server relay takes over (*Connected · via QSend server*).
 * **"WebRTC is turned off" on iPhone.** Lockdown Mode disables WebRTC. Exclude the site: *Settings → Privacy & Security → Lockdown Mode → Configure Web Browsing*.
 * **Something else.** Open **Connection log** at the bottom of the page, tap **Copy log** on both devices and include it when you report the problem.
 
@@ -79,16 +82,16 @@ npx wrangler deploy
 ```
 The free Workers plan is enough. If your worker URL is different from `wss://qsend-signal.qsend-test.workers.dev`, change `PROD_SIGNAL_URL` in `app.js` **and** the `connect-src` entries in the Content-Security-Policy in `index.html`, and set `ALLOWED_ORIGINS` in `server/wrangler.toml` to the address of your site.
 
-### 3. TURN relay (recommended)
-Without TURN, two devices that cannot reach each other directly cannot connect. Cloudflare's TURN service includes 1,000 GB per month free ($0.05/GB after that).
-1. Cloudflare dashboard → **Realtime** → **TURN Server** → **Create**. Copy the *Turn Token ID* and the *API Token*.
-2. Store them as secrets of the worker (they never go into git):
+### 3. TURN relay (optional)
+Not needed: when devices can't connect directly, the server relay above takes over. A TURN relay is an alternative that keeps transfers on WebRTC. Cloudflare's TURN service needs Cloudflare Realtime to be activated with a card on file; it includes 1,000 GB per month free ($0.05/GB after that).
+1. Cloudflare dashboard → **Realtime** → **TURN Server** → **Create**. Copy the key ID and the API token (the token is shown only once).
+2. Store them as secrets of the worker (they never go into git; on Windows PowerShell type `npx.cmd` instead of `npx`):
    ```bash
    cd server
    npx wrangler secret put TURN_KEY_ID
    npx wrangler secret put TURN_KEY_API_TOKEN
    ```
-3. `https://<your-worker>/health` now reports `"relay": true`, and the app's connection log says "TURN relay available". The worker hands out short-lived credentials from `/ice`; the API token stays on the server.
+3. `https://<your-worker>/health` now reports `"relay": true` (it actually requests credentials, so a wrong token shows up there as `relayError`), and the app's connection log says "TURN relay available". Each session gets its own credentials, valid for 4 hours; the API token stays on the server. Browsers still connect directly whenever they can — the relay is only used when that fails.
 
 ### Releasing a new version
 Bump the version in `version.json`, `app.js` (`VERSION`), `sw.js` (`VERSION` and the `?v=` entries) and the `?v=` query strings in `index.html`. `node tests/check.js` verifies they agree (CI runs it on every push). Open pages notice the new `version.json` and reload when idle.
@@ -106,7 +109,7 @@ cd tests && npm install && npx playwright install chromium
 npm test                                   # two browsers transfer real files, SHA-256 checked
 SIGNAL=ws://localhost:8787 npm test        # same, against `wrangler dev`
 ```
-Scenarios: link transfer (empty, Unicode-named, 5 MB and 40 MB files), typed code with symbol confirmation, a second batch over the same connection, server reconnect while waiting, "Start over" on one side, old-client rejection, and the upgrade from QSend 1.x's service worker.
+Scenarios: link transfer (empty, Unicode-named, 5 MB and 40 MB files), typed code with symbol confirmation, a second batch over the same connection, server reconnect while waiting, "Start over" on one side, the HTTPS fallback (forced, mixed and automatic), a server that is briefly unreachable at the start, a lost answer to the receiver's join, transfers through the server relay (WebSocket, HTTPS, mixed, typed code, receiver-side trigger, a drop mid-transfer), a relay-only transfer through a real TURN server (needs coturn: `apt-get install coturn`), old-client rejection, and the upgrade from QSend 1.x's service worker. `npm run test:safari` (macOS) does the same between the real Safari and Chromium, including the server relay.
 
 ### Project layout
 ```

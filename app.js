@@ -2,11 +2,13 @@
  * QSend v2 — private peer-to-peer file transfer in the browser.
  *
  *   sender ──── WebRTC DataChannel (DTLS) + AES-256-GCM frames ────► receiver
- *      └──────── signaling server: only SDP / ICE, never data ─────────┘
+ *      └──────── signaling server: SDP / ICE ──────────────────────────┘
+ *   When the devices cannot reach each other directly, the same encrypted
+ *   frames go through the signaling server instead (the server relay).
  *
  * Sections
  *   1 config   2 utilities   3 log   4 signaling   5 WebRTC link
- *   6 secure channel   7 transfer   8 UI   9 controller   10 boot
+ *   5b server relay   6 secure channel   7 transfer   8 UI   9 controller   10 boot
  *
  * When releasing a new version bump VERSION here, in version.json, in sw.js,
  * and in the ?v= query strings in index.html.
@@ -18,7 +20,7 @@
   // 1. CONFIG
   // ════════════════════════════════════════════════════════════════
 
-  const VERSION = '2.0.2';
+  const VERSION = '2.0.4';
   const PROTO = 2; // wire protocol: both devices must speak the same one
 
   // Production signaling server (Cloudflare Worker in server/).
@@ -30,9 +32,12 @@
   const T = {
     ICE_FETCH: 4000,          // ms to wait for /ice before using public STUN
     SIGNAL_OPEN: 8000,        // ms to open the WebSocket before trying HTTPS
+    START_TIMEOUT: 10000,     // ms for the HTTPS create/join request
+    START_TRIES: 3,           // extra tries when the server can't be reached at the start
     PING: 25000,              // keep-alive for mobile NATs
     RESUME_TRIES: 7,          // reconnect attempts after the server connection drops
     P2P_ATTEMPT: 20000,       // ms per connection attempt
+    P2P_RELAY_AFTER: 10000,   // ms to try a direct connection before using the server relay
     P2P_ATTEMPTS: 3,          // attempts before giving up
     ICE_GRACE: 6000,          // ms of "disconnected" before an ICE restart
     HANDSHAKE: 20000,         // ms for the encryption handshake
@@ -43,6 +48,8 @@
     READ: 1 << 20,            // read files in 1 MiB blocks
     CHUNK_MIN: 16 << 10,      // 16 KiB frames: safe for every browser pair
     CHUNK_MAX: 64 << 10,      // 64 KiB frames when SCTP allows bigger messages
+    RELAY_CHUNK: 256 << 10,   // frames through the server relay (fewer, bigger messages)
+    RELAY_POST: 2 << 20,      // relay bytes per HTTPS upload
     WINDOW: 8 << 20,          // max bytes sent but not yet acknowledged
     HIGH: 4 << 20,            // pause while the DataChannel buffer is above this
     LOW: 1 << 20,             // …and resume below this
@@ -63,6 +70,11 @@
     const override = new URLSearchParams(location.search).get('signal');
     return override || (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/';
   })();
+
+  // ?ice=relay sends everything through the TURN relay (to test the relay
+  // from a given network). Only the device that opens the page with it is
+  // affected; the share link does not carry it.
+  const FORCE_RELAY = new URLSearchParams(location.search).get('ice') === 'relay';
 
   // Base URL of the server's HTTPS endpoints (fallback transport).
   const HTTP_BASE = (function () {
@@ -254,7 +266,10 @@
   function setIceConfig(ice) {
     if (!ice || !Array.isArray(ice.iceServers) || !ice.iceServers.length) return;
     iceConfig = { iceServers: ice.iceServers, relay: !!ice.relay };
-    Log.info('ice', 'network config from server — TURN relay ' + (ice.relay ? 'available' : 'not configured'));
+    const urls = [];
+    ice.iceServers.forEach((s) => [].concat(s.urls || []).forEach((u) => urls.push(String(u))));
+    Log.info('ice', 'network config from server — TURN relay ' + (ice.relay ? 'available' : 'not configured') + ' · ' + urls.join(' '));
+    if (FORCE_RELAY) Log.warn('ice', 'no direct connections (?ice=relay)' + (ice.relay ? ' — using the TURN relay' : ' — no TURN relay here, so the server relay will carry the transfer'));
   }
 
   function getIceConfig() {
@@ -308,6 +323,10 @@
       this.retryTimer = null;
       this.pingTimer = null;
       this.waiter = null;
+      this.startTries = 0;
+      // Identifies this device's join, so a retried join whose first answer got
+      // lost is recognised instead of being turned away as "another device".
+      this.jid = b64u(randBytes(16));
       this.handlers = {};
       // HTTPS transport
       this.lastSeq = 0;
@@ -317,6 +336,11 @@
       this.outbox = [];
       this.flushing = false;
       this.flushTimer = null;
+      // server relay
+      this.serverRelay = false;  // the server can carry data when there is no direct connection
+      this.relayCh = null;
+      this.relayEarly = [];      // relay data that arrived just before its channel
+      this.relayPollCtrl = null;
     }
 
     on(type, fn) {
@@ -353,6 +377,7 @@
       u.searchParams.set('role', this.role);
       if (this.code) u.searchParams.set('code', this.code);
       if (resuming && this.token) u.searchParams.set('token', this.token);
+      else if (this.role === 'recv') u.searchParams.set('jid', this.jid);
       let ws;
       try {
         ws = new WebSocket(u.toString());
@@ -361,6 +386,7 @@
         return;
       }
       this.ws = ws;
+      ws.binaryType = 'arraybuffer';
       const openTimer = setTimeout(() => {
         if (ws.readyState !== WebSocket.OPEN) {
           Log.warn('signal', 'server did not answer in time');
@@ -376,7 +402,7 @@
         Log.info('signal', resuming ? 'reconnected to server, resuming session' : 'connected to server');
         if (!resuming) {
           if (this.role === 'send') this.raw({ type: 'create', v: PROTO, app: VERSION });
-          else this.raw({ type: 'join', code: this.code, v: PROTO, app: VERSION });
+          else this.raw({ type: 'join', code: this.code, v: PROTO, app: VERSION, jid: this.jid });
         }
         this.startPing();
       };
@@ -393,6 +419,8 @@
       this.ws = null;
       this.ready = false;
       this.stopPing();
+      // Relay data in flight on that socket is gone: the relay channel can't continue.
+      if (this.relayCh && !this.relayCh.http) this.relayCh.lost('the connection to the server dropped');
       Log.info('signal', 'server connection closed (' + e.code + (e.reason ? ' ' + e.reason : '') + ')');
       if (this.closed) return;
       if (!ws.qsendOpened && !this.fatal) {
@@ -405,6 +433,7 @@
         }
       }
       if (this.waiter) {
+        if (this.retryStart('the server connection closed before the session started')) return;
         this.failWaiter(new QError('server', 'Could not reach the QSend server. Check your internet connection and try again.'));
         return;
       }
@@ -445,6 +474,10 @@
     }
 
     onMessage(data) {
+      if (typeof data !== 'string') {
+        this.onRelayData(data);
+        return;
+      }
       if (data === 'pong') return;
       let msg;
       try { msg = JSON.parse(data); } catch (e) { return; }
@@ -458,6 +491,7 @@
           if (this.ready && this.code === msg.code) return;
           this.code = msg.code;
           this.token = msg.token || null;
+          this.serverRelay = msg.serverRelay === true;
           setIceConfig(msg.ice);
           this.markReady();
           Log.info('signal', 'session ' + msg.code + ' created' + (this.token ? '' : ' (server without reconnect support)'));
@@ -465,6 +499,7 @@
           return;
         case 'joined':
           this.token = msg.token || this.token;
+          this.serverRelay = msg.serverRelay === true;
           setIceConfig(msg.ice);
           this.markReady();
           Log.info('signal', 'joined session ' + this.code);
@@ -477,6 +512,10 @@
           return;
         case 'error':
           Log.warn('signal', 'server: ' + msg.message);
+          if (msg.code === 'retry' && this.waiter && this.retryStart('the server was busy')) {
+            this.dropSocket();
+            return;
+          }
           if (msg.code && FATAL_CODES.indexOf(msg.code) !== -1) this.fatal = true;
           if (this.waiter) {
             this.failWaiter(new QError('server', msg.message));
@@ -510,6 +549,33 @@
       this.waiter = null;
       this.close(false);
       if (w) w.reject(err);
+    }
+
+    /**
+     * The server could not be reached while starting a session (a network
+     * blip, a server restart): try again a few times before showing an error.
+     */
+    retryStart(reason) {
+      if (this.closed || !this.waiter || this.startTries >= T.START_TRIES) return false;
+      const delay = [800, 2000, 4000][this.startTries++] || 4000;
+      Log.warn('signal', reason + ' — trying again in ' + delay / 1000 + ' s (' + this.startTries + '/' + T.START_TRIES + ')');
+      clearTimeout(this.retryTimer);
+      this.retryTimer = setTimeout(() => {
+        this.retryTimer = null;
+        if (this.closed || !this.waiter) return;
+        if (this.transport === 'http') this.httpStart();
+        else this.open(false);
+      }, delay);
+      return true;
+    }
+
+    /** Forget the current WebSocket without treating its end as a failure. */
+    dropSocket() {
+      const ws = this.ws;
+      this.ws = null;
+      this.ready = false;
+      this.stopPing();
+      if (ws) { try { ws.close(); } catch (e) { /* ignore */ } }
     }
 
     /** Mobile browsers kill connections in the background: reconnect as soon as the page is visible. */
@@ -611,18 +677,24 @@
     async httpStart() {
       try {
         const msg = this.role === 'send'
-          ? await this.http('create', { v: PROTO, app: VERSION })
-          : await this.http('join', { v: PROTO, app: VERSION, code: this.code, token: this.token || undefined });
+          ? await this.http('create', { v: PROTO, app: VERSION }, T.START_TIMEOUT)
+          : await this.http('join', { v: PROTO, app: VERSION, code: this.code, token: this.token || undefined, jid: this.jid }, T.START_TIMEOUT);
         if (this.closed) return;
         if (this.role === 'send') this.code = msg.code;
         this.token = msg.token;
+        this.serverRelay = msg.serverRelay === true;
         setIceConfig(msg.ice);
         Log.info('signal', (this.role === 'send' ? 'session ' + this.code + ' created' : 'joined session ' + this.code) + ' (HTTPS)');
         this.markReady();
         this.settleWaiter(Object.assign({ type: this.role === 'send' ? 'created' : 'joined' }, msg));
         this.pollLoop(false);
       } catch (e) {
-        if (e && e.serverCode && FATAL_CODES.indexOf(e.serverCode) !== -1) this.fatal = true;
+        if (this.closed) return;
+        if (e && e.serverCode && FATAL_CODES.indexOf(e.serverCode) !== -1) {
+          this.fatal = true;
+        } else if (this.waiter && e && (e.network || e.status >= 500 || e.status === 429 || e.serverCode === 'retry')) {
+          if (this.retryStart(e.network ? 'could not reach the server' : 'the server answered ' + e.status)) return;
+        }
         if (this.waiter) this.failWaiter(e instanceof QError ? e : new QError('server'));
         else this.emit('lost', { resumable: false });
       }
@@ -638,6 +710,12 @@
           const quick = !this.ready || resuming;
           const res = await this.http('poll', { code: this.code, role: this.role, token: this.token, after: this.lastSeq, wait: quick ? 0 : 1 }, 35000);
           if (this.closed) break;
+          if (res.gone) {
+            this.fatal = true;
+            this.ready = false;
+            this.emit('session-expired', { reason: res.reason || 'expired' });
+            break;
+          }
           if (!this.ready || resuming) {
             this.markReady();
             if (resuming || failures) {
@@ -693,7 +771,11 @@
       while (this.outbox.length && !this.closed && !this.fatal) {
         const batch = this.outbox.slice(0, 40);
         try {
-          await this.http('send', { code: this.code, role: this.role, token: this.token, msgs: batch });
+          const res = await this.http('send', { code: this.code, role: this.role, token: this.token, msgs: batch });
+          if (res.gone) {
+            this.outbox = [];
+            break;
+          }
           this.outbox.splice(0, batch.length);
           failures = 0;
         } catch (e) {
@@ -709,6 +791,90 @@
       if (this.outbox.length && !this.closed && !this.fatal && failures <= 6) this.scheduleFlush();
     }
 
+    // ── Server relay plumbing (used by RelayChannel) ───────────────
+
+    onRelayData(buf) {
+      if (this.relayCh) this.relayCh.receive(buf);
+      else if (this.relayEarly.length < 512) this.relayEarly.push(buf);
+    }
+
+    attachRelay(ch) {
+      this.relayCh = ch;
+      const early = this.relayEarly;
+      this.relayEarly = [];
+      for (const b of early) if (this.relayCh === ch) ch.receive(b);
+    }
+
+    detachRelay(ch) {
+      if (this.relayCh !== ch) return;
+      this.relayCh = null;
+      if (this.relayPollCtrl) { try { this.relayPollCtrl.abort(); } catch (e) { /* ignore */ } }
+    }
+
+    /** WebSocket transport: one binary message. False when the socket isn't usable. */
+    sendRelayWs(bytes) {
+      if (this.transport !== 'ws' || !this.ws || this.ws.readyState !== WebSocket.OPEN || !this.ready) return false;
+      try {
+        this.ws.send(bytes);
+        return true;
+      } catch (e) {
+        return false;
+      }
+    }
+
+    wsBuffered() {
+      return this.ws ? this.ws.bufferedAmount : 0;
+    }
+
+    /** HTTPS transport: POST to /h/<path>; resolves {json} or {buf} (binary relay data). */
+    async relayFetch(path, body, timeoutMs, isPoll) {
+      const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+      if (isPoll) this.relayPollCtrl = ctrl;
+      const timer = setTimeout(() => { if (ctrl) ctrl.abort(); }, timeoutMs);
+      try {
+        const res = await fetch(HTTP_BASE + '/h/' + path, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=UTF-8' }, // a "simple" request: no CORS preflight
+          body,
+          cache: 'no-store',
+          credentials: 'omit',
+          signal: ctrl ? ctrl.signal : undefined,
+        });
+        const type = res.headers.get('Content-Type') || '';
+        if (!res.ok || /json/i.test(type)) {
+          let data = null;
+          try { data = await res.json(); } catch (e) { data = null; }
+          if (!res.ok) {
+            const err = new QError('server', (data && data.error) || 'The QSend server answered with an error (' + res.status + ').');
+            err.status = res.status;
+            err.serverCode = data && data.code;
+            throw err;
+          }
+          return { json: data || {} };
+        }
+        return { buf: await res.arrayBuffer() };
+      } catch (e) {
+        if (e instanceof QError) throw e;
+        const err = new QError('server', 'Could not reach the QSend server.');
+        err.network = true;
+        throw err;
+      } finally {
+        clearTimeout(timer);
+        if (isPoll && this.relayPollCtrl === ctrl) this.relayPollCtrl = null;
+      }
+    }
+
+    relayUpload(rid, records) {
+      const head = te.encode(JSON.stringify({ role: this.role, token: this.token, rid }));
+      const len = new Uint8Array(4);
+      new DataView(len.buffer).setUint32(0, head.length);
+      return this.relayFetch('rsend?code=' + encodeURIComponent(this.code), new Blob([len, head].concat(records)), 45000, false);
+    }
+
+    relayPoll(rid, after) {
+      return this.relayFetch('rpoll', JSON.stringify({ code: this.code, role: this.role, token: this.token, rid, after, wait: 1 }), 35000, true);
+    }
+
     /** endSession: also tells the server to delete the room for both devices. */
     close(endSession) {
       this.closed = true;
@@ -717,6 +883,7 @@
       this.stopPing();
       if (this.wakePoll) this.wakePoll();
       if (this.pollCtrl) { try { this.pollCtrl.abort(); } catch (e) { /* ignore */ } }
+      if (this.relayPollCtrl) { try { this.relayPollCtrl.abort(); } catch (e) { /* ignore */ } }
       if (this.transport === 'http' && endSession && this.token) {
         this.http('leave', { code: this.code, role: this.role, token: this.token }).catch(() => {});
       }
@@ -740,7 +907,7 @@
     constructor(opts) {
       this.role = opts.role;           // 'sender' | 'receiver'
       this.signal = opts.signal;
-      this.cb = opts;                  // onOpen, onClose, onRoute, onState, onFailed, onLegacy
+      this.cb = opts;                  // onOpen, onClose, onRoute, onState, onFailed, onLegacy, canRelay, onFallback
       this.pc = null;
       this.dc = null;
       this.nid = null;
@@ -755,7 +922,13 @@
       this.closed = false;
       this.paused = false;
       this.relay = false;
+      this.gaveUp = false;
       this.chain = Promise.resolve();
+    }
+
+    /** The sender can switch to the server relay instead of retrying a direct connection. */
+    relayable() {
+      return this.role === 'sender' && !!(this.cb.canRelay && this.cb.canRelay());
     }
 
     isOpen() {
@@ -781,6 +954,7 @@
       if (this.role !== 'sender' || this.closed) return;
       if (this.isOpen()) return;
       this.paused = false;
+      this.gaveUp = false;
       this.attempt++;
       if (this.attempt > T.P2P_ATTEMPTS) {
         this.fail();
@@ -827,7 +1001,7 @@
     }
 
     createPc(nid, cfg) {
-      const pc = new RTCPeerConnection({ iceServers: cfg.iceServers });
+      const pc = new RTCPeerConnection({ iceServers: cfg.iceServers, iceTransportPolicy: FORCE_RELAY ? 'relay' : 'all' });
       this.pc = pc;
       const counts = this.diag.local;
       pc.onicecandidate = (e) => {
@@ -835,6 +1009,7 @@
         const c = e.candidate;
         if (!c) {
           Log.info('p2p', 'local network candidates: ' + Object.keys(counts).map((k) => k + ' ' + counts[k]).join(', '));
+          if (!Object.keys(counts).some((k) => counts[k] > 0)) this.noCandidates();
           return;
         }
         if (!c.candidate) return; // end-of-candidates marker
@@ -981,7 +1156,36 @@
         return;
       }
       if (this.isOpen()) this.iceRestart(reason);
+      else if (this.relayable()) this.giveUp(reason);
       else this.start(reason);
+    }
+
+    /** No candidates at all (blocked WebRTC, relay-only policy without a relay): nothing to try. */
+    noCandidates() {
+      Log.warn('p2p', 'this device offered no network addresses, so a direct connection is impossible');
+      if (this.role === 'sender') {
+        if (this.relayable()) this.giveUp('no network addresses on this device');
+      } else {
+        this.signal.send({ type: 'ice', nid: this.nid, restart: true, why: 'no-candidates' });
+      }
+    }
+
+    /** Sender: stop trying to connect directly and hand over to the server relay. */
+    async giveUp(reason) {
+      if (this.role !== 'sender' || this.closed || this.gaveUp || this.isOpen()) return;
+      this.gaveUp = true;
+      this.paused = true;
+      clearTimeout(this.timer);
+      clearTimeout(this.graceTimer);
+      await this.describe('no direct connection (' + reason + ')');
+      if (this.closed) return;
+      if (this.isOpen()) { // it connected after all
+        this.gaveUp = false;
+        this.paused = false;
+        return;
+      }
+      this.teardownPc();
+      if (this.cb.onFallback) this.cb.onFallback(reason);
     }
 
     async iceRestart(reason) {
@@ -1012,12 +1216,18 @@
     armTimer(nid, ms) {
       clearTimeout(this.timer);
       if (this.role !== 'sender') return;
+      const relay = this.relayable();
+      const wait = ms || (relay ? T.P2P_RELAY_AFTER : T.P2P_ATTEMPT);
       this.timer = setTimeout(() => {
         if (this.nid !== nid || this.isOpen() || this.paused) return;
+        if (relay && this.relayable()) {
+          this.giveUp('nothing after ' + Math.round(wait / 1000) + ' s');
+          return;
+        }
         this.describe('attempt timed out').then(() => {
           if (this.nid === nid && !this.isOpen() && !this.paused) this.start('timed out');
         });
-      }, ms || T.P2P_ATTEMPT);
+      }, wait);
     }
 
     /** One log line saying where a connection attempt got stuck (for "Copy log" reports). */
@@ -1121,6 +1331,237 @@
     close() {
       this.closed = true;
       this.teardownPc();
+    }
+  }
+
+  // ════════════════════════════════════════════════════════════════
+  // 5b. SERVER RELAY — when the devices cannot reach each other directly,
+  //     the secure channel's frames (already end-to-end encrypted) travel
+  //     through the signaling server instead of a WebRTC data channel. It
+  //     looks like a data channel to the code below, so encryption and
+  //     transfer work exactly the same; the server only ever sees ciphertext.
+  //
+  //   record    [u32 seq][u8 kind: 0 text, 1 binary][u32 length][payload]
+  //   WebSocket binary messages carrying records, in both directions
+  //   HTTPS     POST /h/rsend?code=…  [u32 n][{role,token,rid}: n bytes][records…] → {stored}
+  //             POST /h/rpoll {code,role,token,rid,after,wait} → records with seq > after
+  //   Sequence numbers count up from 1 in each direction without gaps. The
+  //   server ignores repeats (a retried upload); the receiving page checks
+  //   that nothing is missing and stops the channel if something is.
+  // ════════════════════════════════════════════════════════════════
+
+  const REC_HDR = 9;
+
+  function packRecord(seq, kind, payload) {
+    const out = new Uint8Array(REC_HDR + payload.length);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, seq);
+    out[4] = kind;
+    dv.setUint32(5, payload.length);
+    out.set(payload, REC_HDR);
+    return out;
+  }
+
+  function parseRecords(buf) {
+    const u8 = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+    const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    const out = [];
+    let off = 0;
+    while (off < u8.length) {
+      if (u8.length - off < REC_HDR) throw new Error('truncated record');
+      const seq = dv.getUint32(off);
+      const kind = u8[off + 4];
+      const len = dv.getUint32(off + 5);
+      off += REC_HDR;
+      if (len > u8.length - off) throw new Error('truncated record');
+      out.push({ seq, kind, data: u8.subarray(off, off + len) });
+      off += len;
+    }
+    return out;
+  }
+
+  class RelayChannel {
+    constructor(signal, rid) {
+      this.signal = signal;
+      this.rid = rid;
+      this.isRelay = true;
+      this.http = signal.transport === 'http';
+      this.readyState = 'open';
+      this.binaryType = 'arraybuffer';
+      this.bufferedAmountLowThreshold = 0;
+      this.onmessage = null;
+      this.listeners = {};
+      this.txSeq = 0;
+      this.rxSeq = 0;
+      this.out = [];        // HTTPS: records the server has not confirmed yet
+      this.outBytes = 0;
+      this.pumping = false;
+      this.lowTimer = null;
+      this.stats = { sent: 0, received: 0 };
+      signal.attachRelay(this);
+      Log.info('relay', 'relaying through the QSend server over ' + (this.http ? 'HTTPS' : 'its WebSocket'));
+      if (this.http) this.pollLoop();
+    }
+
+    get bufferedAmount() {
+      return this.http ? this.outBytes : this.signal.wsBuffered();
+    }
+
+    addEventListener(type, fn) {
+      (this.listeners[type] = this.listeners[type] || []).push(fn);
+    }
+
+    removeEventListener(type, fn) {
+      if (this.listeners[type]) this.listeners[type] = this.listeners[type].filter((f) => f !== fn);
+    }
+
+    emit(type, ev) {
+      const fns = (this.listeners[type] || []).slice();
+      if (type === 'message' && typeof this.onmessage === 'function') fns.unshift(this.onmessage);
+      for (const fn of fns) {
+        try { fn(ev); } catch (e) { Log.warn('relay', type + ' handler failed', e && e.message); }
+      }
+    }
+
+    send(data) {
+      if (this.readyState !== 'open') throw new QError('closed');
+      let kind = 1;
+      let payload;
+      if (typeof data === 'string') {
+        kind = 0;
+        payload = te.encode(data);
+      } else if (data instanceof ArrayBuffer) {
+        payload = new Uint8Array(data);
+      } else {
+        payload = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+      }
+      const rec = packRecord(++this.txSeq, kind, payload);
+      this.stats.sent += payload.length;
+      if (this.http) {
+        this.out.push({ seq: this.txSeq, bytes: rec });
+        this.outBytes += rec.length;
+        this.pump();
+      } else if (!this.signal.sendRelayWs(rec)) {
+        this.lost('the connection to the server dropped');
+        return;
+      }
+      this.watchBuffer();
+    }
+
+    /** Data channels fire "bufferedamountlow"; emulate it. */
+    watchBuffer() {
+      if (this.lowTimer || this.bufferedAmount <= this.bufferedAmountLowThreshold) return;
+      this.lowTimer = setInterval(() => {
+        if (this.readyState !== 'open' || this.bufferedAmount <= this.bufferedAmountLowThreshold) {
+          clearInterval(this.lowTimer);
+          this.lowTimer = null;
+          if (this.readyState === 'open') this.emit('bufferedamountlow', {});
+        }
+      }, 50);
+    }
+
+    /** HTTPS: upload records in order; a failed upload is simply sent again. */
+    async pump() {
+      if (this.pumping || this.readyState !== 'open') return;
+      this.pumping = true;
+      let failures = 0;
+      while (this.out.length && this.readyState === 'open') {
+        const batch = [];
+        let size = 0;
+        for (const r of this.out) {
+          if (batch.length && size + r.bytes.length > X.RELAY_POST) break;
+          batch.push(r.bytes);
+          size += r.bytes.length;
+        }
+        try {
+          const res = (await this.signal.relayUpload(this.rid, batch)).json || {};
+          if (this.readyState !== 'open') break;
+          if (res.gone || res.broken) {
+            this.lost(res.gone ? 'the session ended' : 'the server stopped relaying (' + (res.reason || '?') + ')');
+            break;
+          }
+          const stored = Number(res.stored) || 0;
+          while (this.out.length && this.out[0].seq <= stored) {
+            this.outBytes -= this.out[0].bytes.length;
+            this.out.shift();
+          }
+          failures = 0;
+        } catch (e) {
+          if (this.readyState !== 'open') break;
+          if (e.status === 403 || e.status === 404 || e.status === 409 || e.status === 413 || e.status === 400 || ++failures > 8) {
+            this.lost('could not upload to the server (' + (e.status || 'network') + ')');
+            break;
+          }
+          await new Promise((r) => setTimeout(r, Math.min(5000, 300 * Math.pow(2, failures))));
+        }
+      }
+      this.pumping = false;
+    }
+
+    /** HTTPS: long-poll for the other device's records. */
+    async pollLoop() {
+      let failures = 0;
+      while (this.readyState === 'open') {
+        try {
+          const res = await this.signal.relayPoll(this.rid, this.rxSeq);
+          if (this.readyState !== 'open') break;
+          if (res.json) {
+            if (res.json.gone || res.json.broken) {
+              this.lost(res.json.gone ? 'the session ended' : 'the server stopped relaying (' + (res.json.reason || '?') + ')');
+              break;
+            }
+          } else if (res.buf && res.buf.byteLength) {
+            this.receive(res.buf);
+          }
+          failures = 0;
+        } catch (e) {
+          if (this.readyState !== 'open') break;
+          if (e.status === 403 || e.status === 404 || ++failures > 8) {
+            this.lost('could not reach the server (' + (e.status || 'network') + ')');
+            break;
+          }
+          await new Promise((r) => setTimeout(r, Math.min(5000, 300 * Math.pow(2, failures))));
+        }
+      }
+    }
+
+    /** Records from the server (a WebSocket message or a poll answer). */
+    receive(buf) {
+      if (this.readyState !== 'open') return;
+      let recs;
+      try {
+        recs = parseRecords(buf);
+      } catch (e) {
+        this.lost('unreadable data from the server');
+        return;
+      }
+      for (const r of recs) {
+        if (this.readyState !== 'open') return;
+        if (r.seq <= this.rxSeq) continue; // already have it (a repeated poll answer)
+        if (r.seq !== this.rxSeq + 1) {
+          this.lost('data went missing on the way (' + (this.rxSeq + 1) + ' expected, ' + r.seq + ' arrived)');
+          return;
+        }
+        this.rxSeq = r.seq;
+        this.stats.received += r.data.length;
+        this.emit('message', { data: r.kind === 0 ? td.decode(r.data) : r.data.slice().buffer });
+      }
+    }
+
+    lost(reason) {
+      if (this.readyState === 'closed') return;
+      Log.warn('relay', 'relay stopped: ' + reason);
+      this.close();
+    }
+
+    close() {
+      if (this.readyState === 'closed') return;
+      this.readyState = 'closed';
+      clearInterval(this.lowTimer);
+      this.lowTimer = null;
+      this.signal.detachRelay(this);
+      Log.info('relay', 'relay closed · sent ' + fmtBytes(this.stats.sent) + ', received ' + fmtBytes(this.stats.received));
+      this.emit('close', {});
     }
   }
 
@@ -1700,7 +2141,8 @@
     },
 
     route(info) {
-      if (info.relay) UI.conn('relay', 'Connected · via relay');
+      if (info.server) UI.conn('relay', 'Connected · via QSend server');
+      else if (info.relay) UI.conn('relay', 'Connected · via relay');
       else UI.conn('ok', info.local ? 'Connected · local network' : 'Connected · direct');
     },
   };
@@ -1917,6 +2359,9 @@
     received: [],      // receiver: finished files (kept until "Start over")
     waitTimer: null,
     pastedSecret: null,
+    route: null,       // how the devices are connected (direct / local network / relay)
+    relay: null,       // RelayChannel while the data goes through the server
+    peerApp: null,     // sender: the receiver's QSend version
   };
 
   // Phases
@@ -1971,6 +2416,21 @@
     return !!(S.link && S.link.isOpen());
   }
 
+  /** a.b.c ≥ min (versions of QSend). */
+  function versionAtLeast(v, min) {
+    const a = String(v || '').split('.').map(Number);
+    const b = min.split('.').map(Number);
+    for (let i = 0; i < 3; i++) {
+      if ((a[i] || 0) !== b[i]) return (a[i] || 0) > b[i];
+    }
+    return true;
+  }
+
+  /** Sender: may the data go through the server when there is no direct connection? */
+  function canRelay() {
+    return !!(S.mode === 'send' && S.signal && S.signal.serverRelay && versionAtLeast(S.peerApp, '2.0.4'));
+  }
+
   // ── Sender ─────────────────────────────────────────────────────
 
   function addFiles(list) {
@@ -2015,8 +2475,9 @@
   }
 
   function onPeerJoined(msg) {
+    if (msg && typeof msg.app === 'string') S.peerApp = msg.app;
     if (S.mode !== 'send' || ['waiting', 'connecting'].indexOf(S.phase) === -1) return;
-    if (isP2POpen()) return;
+    if (isP2POpen() || S.relay) return;
     Log.info('session', 'receiver ' + (msg && msg.resumed ? 'is back' : 'joined') + (msg && msg.app ? ' (QSend ' + msg.app + ')' : ''));
     setPhase('connecting');
     UI.conn('wait', 'Connecting…');
@@ -2209,6 +2670,10 @@
       if (S.mode === 'send' && m.peer && ['waiting', 'connecting'].indexOf(S.phase) !== -1 && !isP2POpen()) onPeerJoined({ resumed: true });
     });
     sig.on('lost', () => { if (mine()) onServerLost(); });
+    sig.on('relay-open', (m) => { if (mine()) onRelayOpen(m); });
+    sig.on('relay-broken', (m) => {
+      if (mine() && S.relay && (!m.rid || m.rid === S.relay.rid)) S.relay.lost('the server stopped relaying (' + (m.reason || '?') + ')');
+    });
     return sig;
   }
 
@@ -2219,24 +2684,70 @@
       signal: S.signal,
       onOpen: onChannelOpen,
       onClose: onChannelClosed,
-      onRoute: (info) => UI.route(info),
+      onRoute: (info) => {
+        S.route = info;
+        if (S.chan) UI.route(info);
+      },
       onState: (st) => {
         if (st === 'checking' && !isP2POpen()) UI.conn('wait', 'Connecting…');
         if ((st === 'disconnected' || st === 'failed') && isP2POpen()) UI.conn('wait', 'Reconnecting…');
       },
       onFailed: (relay) => fail(new QError(relay ? 'p2p-relay-failed' : 'p2p-failed')),
       onLegacy: () => fail(new QError('legacy')),
+      canRelay,
+      onFallback: startRelay,
     });
     return S.link;
+  }
+
+  // ── Server relay ───────────────────────────────────────────────
+
+  /** Sender: no direct connection — carry the encrypted channel through the server. */
+  function startRelay(reason) {
+    if (S.mode !== 'send' || !S.signal || S.relay || ['connecting', 'waiting'].indexOf(S.phase) === -1) return;
+    Log.info('relay', 'no direct connection (' + reason + ') — continuing through the QSend server');
+    const rid = randId();
+    S.signal.send({ type: 'relay-open', rid });
+    openRelay(rid);
+  }
+
+  /** Receiver: the sender switched to the server relay. */
+  function onRelayOpen(m) {
+    if (S.mode !== 'recv' || !m || typeof m.rid !== 'string' || !/^[\w-]{8,32}$/.test(m.rid)) return;
+    if (S.relay && S.relay.rid === m.rid) return;
+    if (['connecting', 'securing', 'confirm', 'ready', 'received'].indexOf(S.phase) === -1) return;
+    Log.info('relay', 'the sender could not connect directly — continuing through the QSend server');
+    openRelay(m.rid);
+  }
+
+  function openRelay(rid) {
+    if (S.link) { S.link.close(); S.link = null; }
+    if (S.relay) {
+      const old = S.relay;
+      S.relay = null;
+      old.close();
+    }
+    const ch = new RelayChannel(S.signal, rid);
+    S.relay = ch;
+    ch.addEventListener('close', () => {
+      if (S.relay !== ch) return;
+      S.relay = null;
+      onChannelClosed();
+    });
+    S.route = { relay: true, server: true };
+    onChannelOpen(ch, null);
   }
 
   function onChannelOpen(dc, pc) {
     clearTimeout(S.waitTimer);
     if (S.chan) S.chan.close();
-    S.chunk = chunkSizeFor(pc);
+    S.chunk = dc.isRelay ? X.RELAY_CHUNK : chunkSizeFor(pc);
     setPhase('securing');
-    UI.conn('ok', 'Connected');
-    UI.status('Direct connection established — setting up end-to-end encryption…');
+    if (S.route) UI.route(S.route);
+    else UI.conn('ok', 'Connected');
+    UI.status(dc.isRelay
+      ? 'These networks don’t allow a direct connection, so the transfer goes through the QSend server — still end-to-end encrypted. Setting up encryption…'
+      : 'Direct connection established — setting up end-to-end encryption…');
     const chan = new SecureChannel({
       dc,
       role: S.mode === 'send' ? 'sender' : 'receiver',
@@ -2319,6 +2830,10 @@
 
   function onPeerLeftServer() {
     if (isP2POpen()) return;
+    if (S.relay) { // the relay runs over that connection
+      S.relay.lost('the other device lost its connection to the server');
+      return;
+    }
     if (S.mode === 'send' && S.phase === 'connecting') {
       if (S.link) S.link.pause();
       setPhase('waiting');
@@ -2334,6 +2849,10 @@
       if (isP2POpen()) Log.info('session', 'server session closed — the direct connection is not affected');
       return;
     }
+    if (S.relay && ['linked', 'received'].indexOf(S.phase) !== -1) {
+      endSession(m && m.reason === 'closed' ? 'The other device closed the session.' : 'The session has ended.', '');
+      return;
+    }
     fail(new QError(m && m.reason === 'closed' ? 'peer-abort' : 'expired'));
   }
 
@@ -2343,6 +2862,10 @@
   }
 
   function onServerLost() {
+    if (S.relay) {
+      S.relay.lost('lost the connection to the server');
+      return;
+    }
     if (isP2POpen() || ['linked', 'received', 'ended', 'error', 'idle'].indexOf(S.phase) !== -1) {
       Log.info('signal', 'server connection closed — not needed while the direct connection is up');
       return;
@@ -2380,6 +2903,11 @@
     clearTimeout(S.waitTimer);
     if (S.chan) { S.chan.close(); S.chan = null; }
     if (S.link) { S.link.close(); S.link = null; }
+    if (S.relay) {
+      const r = S.relay;
+      S.relay = null;
+      r.close();
+    }
     if (S.signal) { S.signal.close(false); S.signal = null; }
     S.out = null;
     S.inc = null;
@@ -2396,7 +2924,8 @@
     S.received.forEach((f) => { try { URL.revokeObjectURL(f.url); } catch (e) { /* ignore */ } });
     Object.assign(S, {
       mode: null, files: [], received: [], code: null, secret: null, shareUrl: null,
-      keyed: false, sas: null, localOk: false, peerOk: false, accepted: false, pastedSecret: null,
+      keyed: false, sas: null, localOk: false, peerOk: false, accepted: false, pastedSecret: null, route: null,
+      relay: null, peerApp: null,
     });
     ['send-batches', 'recv-batches'].forEach((id) => { $(id).textContent = ''; $(id).hidden = true; });
     ['send-verify', 'recv-verify', 'share-all-btn'].forEach((id) => { $(id).hidden = true; });
@@ -2670,7 +3199,7 @@
   // Small hook for automated tests and remote debugging.
   window.__qsend = {
     version: VERSION,
-    state: () => ({ mode: S.mode, phase: S.phase, code: S.code, keyed: S.keyed, sas: S.sas, chunk: S.chunk, p2p: isP2POpen(), queued: S.files.length, received: S.received.length }),
+    state: () => ({ mode: S.mode, phase: S.phase, code: S.code, keyed: S.keyed, sas: S.sas, chunk: S.chunk, p2p: isP2POpen(), relay: !!S.relay, queued: S.files.length, received: S.received.length }),
     log: () => Log.lines.slice(),
     debug: {
       shareUrl: () => S.shareUrl,

@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.0.4
+* **New: the server relay — transfers work even when the two devices can't reach each other directly** (mobile data, routers that keep devices apart, strict NATs, browsers that hide local addresses). If no direct connection comes up within 10 seconds (or a device offers no network addresses at all), the sender switches to sending the same end-to-end encrypted frames through the QSend signaling server, over its WebSocket or the HTTPS fallback (a sender on one and a receiver on the other works too). The server only ever sees ciphertext; the link secret or the security symbols still protect the key exchange. The connection badge then says "Connected · via QSend server". It runs on the Cloudflare Workers free plan: no card, no charges — if a daily free limit were ever reached, the relay would stop until midnight UTC. Both devices need QSend 2.0.4.
+* **Fix: "Could not reach the QSend server" after a single failed request.** Starting a session now retries up to three times (after 0.8, 2 and 4 s) when the server can't be reached or answers with a temporary error, on both the WebSocket and the HTTPS transport. A receiver whose join went through but whose answer got lost gets the same session back on the retry (a random join id identifies it) instead of "Another device has already connected".
+* The signaling server answers internal errors (for example a Durable Object restarting during a deploy) with a JSON "please retry" that carries CORS headers, instead of an error page the browser could only report as a network failure.
+* **Relay (TURN):** `/health` now reports `"relay": true` only if TURN credentials can actually be generated, and shows `relayError` otherwise. The worker gives browsers one STUN and three relay addresses (UDP and TCP on 3478, TLS on 443) instead of Cloudflare's full list, and stops waiting for the TURN API after 4 s. `?ice=relay` on the sending page forces a transfer through the relay, to check it from a given network. The connection badge keeps showing "via relay" / "local network" / "direct" once encryption starts.
+* Tests: transfers through the server relay (WebSocket, HTTPS, mixed, typed code, receiver-side trigger, a connection drop mid-transfer — which must end as "connection lost", never as a false security alarm), also against the real Worker in `wrangler dev` and between real Safari and Chromium in CI; a server that is briefly unreachable at the start; a lost join answer (both transports); and a relay-only transfer through a real TURN server (coturn). Redeploy the worker.
+
+## 2.0.3
+* Over the HTTPS fallback, a device whose session was ended by the other side now says so ("The other device stopped the session") instead of "expired", and the browser no longer logs a 404 for it. Redeploy the worker.
+* Tests: recognise Firefox's wording of a refused WebSocket.
+
 ## 2.0.2
 * **Fix: Chrome, Edge and Brave could not reach the signaling server on some computers** ("Could not reach the QSend server", while Firefox worked). Two changes:
   * The page no longer contacts the signaling server before opening its WebSocket; the relay settings now arrive with the server's first reply.
