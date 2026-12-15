@@ -641,7 +641,10 @@ export class SessionStore {
   async openRelay(room, rid) {
     if (!validRid(rid)) return null;
     if (room.relayRid === rid) return this.relayState(room);
+    // A late request of a relay that was already replaced must not bring it back.
+    if (Array.isArray(room.oldRids) && room.oldRids.indexOf(rid) !== -1) return null;
     this.wakeRelay();
+    if (room.relayRid) room.oldRids = (room.oldRids || []).concat(room.relayRid).slice(-16);
     room.relayRid = rid;
     await this.putRoom(room);
     this.relay = newRelay(rid, 0);
@@ -655,6 +658,7 @@ export class SessionStore {
     this.wakeRelay();
     this.relay = null;
     if (room && room.relayRid) {
+      room.oldRids = (room.oldRids || []).concat(room.relayRid).slice(-16);
       room.relayRid = null;
       await this.putRoom(room);
     }

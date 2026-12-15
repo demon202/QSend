@@ -23,6 +23,7 @@
  *   FLAKY_WS=n         drop the first n new WebSocket sessions right after they open
  *   FLAKY_HTTP=n       fail the first n create/join requests (network error, then 503)
  *   LOSE_JOIN_REPLY=n  pair the first n receivers, but lose the answer to their join
+ *   LOG_RELAY=1        log where every batch of relayed records goes
  */
 'use strict';
 
@@ -627,6 +628,9 @@ function destroy(room, reason) {
 function openRelay(room, rid) {
   if (typeof rid !== 'string' || !/^[A-Za-z0-9_-]{8,32}$/.test(rid)) return null;
   if (room.relay && room.relay.rid === rid) return room.relay;
+  // A late request of a relay that was already replaced must not bring it back.
+  if (room.oldRids && room.oldRids.indexOf(rid) !== -1) return null;
+  if (room.relay) room.oldRids = (room.oldRids || []).concat(room.relay.rid).slice(-16);
   wakeRelay(room);
   room.relay = {
     rid,
@@ -641,6 +645,7 @@ function openRelay(room, rid) {
 
 function breakRelay(room, reason) {
   const rid = room.relay && room.relay.rid;
+  if (rid) room.oldRids = (room.oldRids || []).concat(rid).slice(-16);
   if (process.env.LOG_HTTP) console.log('[relay] stopped: ' + reason);
   wakeRelay(room);
   room.relay = null;
@@ -682,6 +687,7 @@ function relayIn(room, role, buf) {
   if (!fresh.length) return 'ok';
   const to = other(role);
   const sockets = relaySockets(room, to);
+  if (process.env.LOG_RELAY) console.log(`[relay] ${role} → ${to}: records ${fresh[0].readUInt32BE(0)}..${fresh[fresh.length - 1].readUInt32BE(0)} rid=${relay.rid} → ${sockets.length ? 'socket' : 'queue'} (sockets in room: ${[...room.sockets].map((x) => x.role + ':' + x.readyState + ':' + (x.token === room.receiverToken ? 'tok' : x.token ? 'other' : 'none')).join(',')})`);
   if (sockets.length) {
     const parts = relay.q[to].concat(fresh);
     relay.q[to] = [];

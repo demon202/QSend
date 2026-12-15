@@ -26,7 +26,9 @@ let failures = 0;
 function log(...a) { console.log(...a); }
 function annotate(level, title, message) {
   if (process.env.GITHUB_ACTIONS !== 'true') return;
-  const esc = (t) => String(t).replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
+  // ASCII only: the Linux runner crashes on emoji (security symbols, file names) in these commands.
+  const ascii = (t) => Array.from(String(t)).map((c) => (c.codePointAt(0) < 128 ? c : '\\u{' + c.codePointAt(0).toString(16) + '}')).join('');
+  const esc = (t) => ascii(t).replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
   console.log(`::${level} title=${esc(title).replace(/[:,]/g, ' ')}::${esc(message).slice(0, 60000)}`);
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -83,6 +85,8 @@ const inPage = {
     }
     return { expected, queued: window.__qsend.state().queued };
   },
+  bytes: () => window.__qsend.state().bytes,
+  dropSignal: () => { window.__qsend.debug.dropSignal(); return true; },
   hashes: async () => {
     const hex = (buf) => Array.from(new Uint8Array(buf)).map((x) => x.toString(16).padStart(2, '0')).join('');
     const out = {};
@@ -171,6 +175,29 @@ async function serverRelayTransfer(sender, receiver, senderQuery) {
   return 'via the server relay';
 }
 
+/**
+ * Like Brave on a PC (HTTPS fallback, no direct path) sending to an iPhone whose
+ * server connection drops in the middle of the transfer: it must heal by itself.
+ */
+async function healingTransfer(sender, receiver) {
+  const specs = [{ name: 'healed-on-safari.bin', size: 48 * 1024 * 1024 + 13 }];
+  await sender.open(BASE + '?ice=relay&transport=http');
+  const picked = await sender.run(inPage.pick, specs);
+  await sender.run(inPage.click, 'create-btn');
+  const url = await sender.until(inPage.shareUrl, 'share link', 20000);
+  await receiver.open(BASE);
+  await receiver.run(inPage.capture);
+  await receiver.run(inPage.setHash, url.slice(url.indexOf('#')));
+  await receiver.until(new Function('return window.__qsend.state().bytes >= 4 * 1024 * 1024'), 'the first megabytes');
+  await receiver.run(inPage.dropSignal);
+  await sender.until(phaseIs(['linked']), 'sender to finish after reconnecting', 120000);
+  await receiver.until(phaseIs(['received']), 'receiver to finish after reconnecting', 120000);
+  compare(picked.expected, await receiver.run(inPage.hashes));
+  const lines = await receiver.run(inPage.log);
+  if (!lines.some((l) => /\[recover\] connection lost/.test(l))) throw new Error('nothing was reconnected');
+  return 'healed after the receiver lost its server connection';
+}
+
 async function manualTransfer(sender, receiver) {
   await sender.open(BASE);
   const picked = await sender.run(inPage.pick, SPECS.slice(0, 2));
@@ -234,6 +261,7 @@ function compare(expected, got) {
     // Like Brave on a PC (HTTPS fallback, no direct path) sending to an iPhone.
     ['Chromium over HTTPS → Safari, no direct path', (c) => serverRelayTransfer(c, safari, 'ice=relay&transport=http')],
     ['Safari → Chromium, no direct path', (c) => serverRelayTransfer(safari, c, 'ice=relay')],
+    ['Chromium over HTTPS → Safari, Safari drops its connection mid-transfer', (c) => healingTransfer(c, safari)],
   ];
   for (const [title, fn] of scenarios) {
     const ctx = await chromium.newContext();

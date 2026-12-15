@@ -23,7 +23,7 @@ Open QSend on the receiving device and type the 6-digit code. Both screens then 
 * iPhone / iPad: tap **Save** (Downloads in the Files app) or **Share → Save to Photos / Save to Files**.
 
 **Tips**
-* Keep QSend open and the screen on on both devices until the transfer finishes (QSend asks the browser to keep the screen awake).
+* Keep QSend open and the screen on on both devices until the transfer finishes (QSend asks the browser to keep the screen awake). If a connection drops anyway — a phone locks, the network changes — both devices reconnect by themselves and the transfer continues where it stopped; there is no need to tap **Start over**.
 * After a transfer you can add more files and send them over the same connection.
 * Very large files (more than ~1.5 GB) can fail on iPhone/iPad because Safari limits how much memory a page may use.
 
@@ -45,6 +45,7 @@ Open QSend on the receiving device and type the 6-digit code. Both screens then 
 2. **Peer-to-peer connection** — the browsers open a WebRTC data channel directly to each other (on the same Wi-Fi this stays inside your network). If no direct path comes up within 10 seconds (strict NATs, mobile data, routers that keep devices apart, corporate networks), the sender switches to the **server relay**: the same encrypted frames travel through the signaling server instead, over its WebSocket or HTTPS. This is slower than a direct connection but works on practically any network, and costs nothing on Cloudflare's free plan. (An optional TURN relay can be configured as well, see below.)
 3. **Key exchange** — over the data channel the devices run an ECDH P-256 key exchange with a commitment, derive keys with HKDF-SHA-256 and confirm them before any file data is sent.
 4. **Transfer** — files are read in 1 MiB blocks and sent as 16–64 KiB AES-256-GCM frames with counter nonces (a reordered, replayed or modified frame fails to decrypt). Flow control keeps memory use bounded; the receiver acknowledges progress and confirms each file, and its size is verified before the file is offered for saving.
+5. **Recovery** — if a connection breaks, stalls (no progress for 20 s) or never completes its key exchange, the devices reconnect on their own, over the server relay when the direct path was the problem, at most 5 times in a row. The new connection runs a fresh key exchange authenticated with a key derived from the first one (so the link secret or the symbols are not needed again and an outsider can't take over), and the transfer resumes from the last byte the receiver has. Browsers with WebRTC switched off (iPhone Lockdown Mode, privacy settings or extensions) use the server relay from the start; browsers that hide their own network addresses wait 3 s to be reached directly by the other device before using it.
 
 ## Security
 
@@ -65,7 +66,8 @@ No cookies, no analytics, no third-party scripts or fonts: everything is served 
 * **"Connected · via QSend server" and slower than usual.** The two devices couldn't reach each other directly, so the transfer goes through the server relay (still end-to-end encrypted). Putting both devices on the same Wi-Fi without a VPN usually gives a direct connection again. In Brave, check that *Settings → Privacy and security → WebRTC IP handling policy* is *Default* — other settings hide the addresses a direct connection needs.
 * **"The two devices could not reach each other directly".** Only shown when the server relay isn't available — usually because the other device runs an older, cached QSend. Reload QSend on both devices (the version is at the bottom of the page).
 * **Testing the relays.** `https://qsend-signal.qsend-test.workers.dev/health` shows `"serverRelay": true`, and `"relay"` for the optional TURN relay. Opening the sending page as `https://demon202.github.io/QSend/?ice=relay` rules out direct connections: with TURN configured the badge says *Connected · via relay*, without it the server relay takes over (*Connected · via QSend server*).
-* **"WebRTC is turned off" on iPhone.** Lockdown Mode disables WebRTC. Exclude the site: *Settings → Privacy & Security → Lockdown Mode → Configure Web Browsing*.
+* **"Reconnecting…".** The connection broke (a phone locked its screen or switched networks, the direct path stopped working). Keep both pages open: QSend reconnects by itself and continues the transfer from where it stopped. Only if that fails 5 times in a row does it show an error.
+* **WebRTC is turned off** (iPhone Lockdown Mode, Firefox's `media.peerconnection.enabled`, privacy extensions). Transfers then always go through the server relay, which is slower. For direct transfers on iPhone, exclude the site: *Settings → Privacy & Security → Lockdown Mode → Configure Web Browsing*.
 * **Something else.** Open **Connection log** at the bottom of the page, tap **Copy log** on both devices and include it when you report the problem.
 
 ## Running your own copy
@@ -109,7 +111,7 @@ cd tests && npm install && npx playwright install chromium
 npm test                                   # two browsers transfer real files, SHA-256 checked
 SIGNAL=ws://localhost:8787 npm test        # same, against `wrangler dev`
 ```
-Scenarios: link transfer (empty, Unicode-named, 5 MB and 40 MB files), typed code with symbol confirmation, a second batch over the same connection, server reconnect while waiting, "Start over" on one side, the HTTPS fallback (forced, mixed and automatic), a server that is briefly unreachable at the start, a lost answer to the receiver's join, transfers through the server relay (WebSocket, HTTPS, mixed, typed code, receiver-side trigger, a drop mid-transfer), a relay-only transfer through a real TURN server (needs coturn: `apt-get install coturn`), old-client rejection, and the upgrade from QSend 1.x's service worker. `npm run test:safari` (macOS) does the same between the real Safari and Chromium, including the server relay.
+Scenarios: link transfer (empty, Unicode-named, 5 MB and 40 MB files), typed code with symbol confirmation, a second batch over the same connection, server reconnect while waiting, "Start over" on one side, the HTTPS fallback (forced, mixed and automatic), a server that is briefly unreachable at the start, a lost answer to the receiver's join, transfers through the server relay (WebSocket, HTTPS, mixed, typed code, receiver-side trigger), browsers without WebRTC (sender or receiver), a sender that hides its addresses or may not use UDP, automatic recovery (a direct connection cut in the middle of 160 MB, either device losing its server connection during a relayed transfer, a stalled connection, a first connection whose key exchange never completes, a typed-code session that must not ask for the symbols again), a relay-only transfer through a real TURN server (needs coturn: `apt-get install coturn`), old-client rejection, and the upgrade from QSend 1.x's service worker. `npm run test:safari` (macOS) does the same between the real Safari and Chromium, including the server relay and a Safari that loses its connection mid-transfer.
 
 ### Project layout
 ```
@@ -121,4 +123,4 @@ server/wrangler.toml          worker configuration
 tests/                   end-to-end tests (Playwright) and static checks
 ```
 
-See [CHANGELOG.md](CHANGELOG.md) for what changed in 2.0 and why.
+See [CHANGELOG.md](CHANGELOG.md) for what changed in each version and why.

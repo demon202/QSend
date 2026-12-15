@@ -10,7 +10,9 @@
  *   SENDER=webkit RECEIVER=chromium npm test   # cross-browser (chromium | firefox | webkit)
  *
  * Scenarios: link, manual, more, resume, bye, http, mixed, fallback, flaky, lostjoin,
- *            relay, srelay, srelayhttp, srelaymixed, srelayrecv, srelaydrop,
+ *            relay, srelay, srelayhttp, srelaymixed, srelayrecv,
+ *            healdirect, healsend, healrecv, healmixed, healstall, healfirst, healmanual,
+ *            nortc, nortcrecv, noaddr,
  *            legacy, iphone, sw, stale
  *   TRANSPORT=http npm test                    # run everything over the HTTPS fallback
  *   ("relay" needs coturn's turnserver on the PATH, e.g. apt-get install coturn)
@@ -57,7 +59,9 @@ function log(...a) { console.log(...a); }
 /** GitHub Actions annotation (readable through the public API, unlike job logs). */
 function annotate(level, title, message) {
   if (process.env.GITHUB_ACTIONS !== 'true') return;
-  const esc = (t) => String(t).replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
+  // ASCII only: the Linux runner crashes on emoji (security symbols, file names) in these commands.
+  const ascii = (t) => Array.from(String(t)).map((c) => (c.codePointAt(0) < 128 ? c : '\\u{' + c.codePointAt(0).toString(16) + '}')).join('');
+  const esc = (t) => ascii(t).replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
   console.log(`::${level} title=${esc(title).replace(/[:,]/g, ' ')}::${esc(message).slice(0, 60000)}`);
 }
 
@@ -120,12 +124,35 @@ async function expectDirect(peers) {
   for (const p of peers) {
     const st = await state(p);
     if (st.p2p && !st.relay) continue;
-    if (/webkit/.test(p.name)) {
-      log('    note: ' + p.name + ' connected through the server relay, not directly');
+    if (peers.some((x) => /webkit/.test(x.name))) {
+      log('    note: ' + p.name + ' connected through the server relay, not directly (WebKit in this test setup)');
       continue;
     }
     throw new Error(p.name + ' did not connect directly: ' + JSON.stringify(st));
   }
+}
+
+// What iPhone Lockdown Mode, Firefox's media.peerconnection.enabled=false or a privacy extension do.
+const NO_WEBRTC = `(() => { for (const k of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'RTCDataChannel']) { try { delete window[k]; } catch (e) {} try { Object.defineProperty(window, k, { value: undefined, configurable: true }); } catch (e) {} } })();`;
+
+const waitBytes = (p, n) => p.page.waitForFunction((x) => window.__qsend.state().bytes >= x, n, { timeout: TIMEOUT });
+
+/**
+ * A transfer that was broken on purpose must still finish normally, with every
+ * byte intact, no error shown, and the log saying that it reconnected.
+ */
+async function expectHealed(s, r, files, label) {
+  await waitPhase(s, ['linked', 'error', 'ended'], 120000);
+  await waitPhase(r, ['received', 'error', 'ended'], 120000);
+  for (const p of [s, r]) {
+    const st = await state(p);
+    const banner = (await p.page.textContent('#banner-text').catch(() => '')) || '';
+    if (['linked', 'received'].indexOf(st.phase) === -1 || banner.trim()) throw new Error(p.name + ' did not recover: ' + st.phase + ' ' + banner.trim());
+  }
+  await checkDownloads(r, files, label);
+  const lines = (await logOf(s)).concat(await logOf(r));
+  if (!lines.some((l) => /\[recover\] connection lost/.test(l))) throw new Error(label + ': nothing was reconnected');
+  return lines;
 }
 
 /** Both devices must report the server relay (over the given transport) and the badge must say so. */
@@ -592,24 +619,213 @@ const scenarios = {
     await r.ctx.close();
   },
 
-  // The sender's server connection drops in the middle of a relayed transfer:
-  // both devices must stop with "connection lost" — never a false security alarm.
-  async srelaydrop() {
-    const files = [makeFile('interrupted.bin', 200 * 1024 * 1024)];
+  // A browser with WebRTC switched off sends through the server relay right away.
+  async nortc() {
+    const files = [makeFile('no-webrtc-send.bin', 6 * 1024 * 1024 + 2)];
+    const s = await peer('sender', 'sender');
+    await s.ctx.addInitScript(NO_WEBRTC);
+    const r = await peer('receiver', 'receiver');
+    const link = await startSender(s, files, pageFor({ transport: 'ws' }));
+    const t0 = Date.now();
+    await r.page.goto(link);
+    await waitPhase(s, ['linked']);
+    await waitPhase(r, ['received']);
+    await checkDownloads(r, files, 'nortc');
+    for (const p of [s, r]) await expectServerRelay(p, 'its WebSocket');
+    if (Date.now() - t0 > 8000) throw new Error('took ' + (Date.now() - t0) + ' ms: it should not wait for a direct connection');
+    assertClean([s, r]);
+    await s.ctx.close();
+    await r.ctx.close();
+  },
+
+  // …and so does a receiver without WebRTC (it tells the sender at once).
+  async nortcrecv() {
+    const files = [makeFile('no-webrtc-recv.bin', 6 * 1024 * 1024 + 4)];
+    const s = await peer('sender', 'sender');
+    const r = await peer('receiver', 'receiver');
+    await r.ctx.addInitScript(NO_WEBRTC);
+    const link = await startSender(s, files, pageFor({ transport: 'http' }));
+    const t0 = Date.now();
+    await r.page.goto(link);
+    await waitPhase(s, ['linked']);
+    await waitPhase(r, ['received']);
+    await checkDownloads(r, files, 'nortcrecv');
+    await expectServerRelay(s, 'HTTPS');
+    await expectServerRelay(r, 'HTTPS');
+    if (Date.now() - t0 > 8000) throw new Error('took ' + (Date.now() - t0) + ' ms: it should not wait for a direct connection');
+    assertClean([s, r]);
+    await s.ctx.close();
+    await r.ctx.close();
+  },
+
+  // Privacy settings that hide a device's addresses (Brave's "public interface only", Chrome
+  // policies, WebRTC options of privacy extensions) while STUN is unreachable: the sender gathers
+  // no candidates of its own, yet the receiver can still reach it, so the connection must stay
+  // direct. A browser that may not send UDP at all has to reach the server relay within seconds.
+  async noaddr() {
+    if (SENDER !== 'chromium') { log('    skipped (needs Chromium as the sender)'); return; }
+    const port = PORT + 13;
+    const server = await extraServer(port, { ICE_SERVERS_JSON: '[]' });
+    const launched = [];
+    try {
+      for (const [policy, viaServer] of [['default_public_interface_only', false], ['disable_non_proxied_udp', true]]) {
+        const key = 'chromium-' + policy;
+        browsers[key] = await playwright.chromium.launch({ args: ['--force-webrtc-ip-handling-policy=' + policy], env: Object.assign({}, process.env, { LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8' }) });
+        launched.push(key);
+        const files = [makeFile('noaddr-' + policy + '.bin', 3 * 1024 * 1024 + 5)];
+        const s = await peer(key, 'sender');
+        const r = await peer('receiver', 'receiver');
+        const link = await startSender(s, files, `http://localhost:${port}/`);
+        const t0 = Date.now();
+        await r.page.goto(link);
+        await waitPhase(s, ['linked']);
+        await waitPhase(r, ['received']);
+        const took = Date.now() - t0;
+        await checkDownloads(r, files, 'noaddr ' + policy);
+        const logs = await s.page.evaluate(() => window.__qsend.log());
+        const noAddr = logs.some((l) => /offered no network addresses of its own/.test(l));
+        const st = await state(s);
+        log(`    ${policy}: ${st.relay ? 'server relay' : 'direct'} in ${took} ms${noAddr ? '' : ' (note: the sender still offered addresses)'}`);
+        if (viaServer) {
+          if (!st.relay) throw new Error(policy + ': expected the server relay');
+          if (noAddr && took > 9000) throw new Error(policy + ': took ' + took + ' ms to reach the server relay');
+        } else if (noAddr && (st.relay || !st.p2p)) {
+          throw new Error(policy + ': gave up a direct connection that the receiver could make: ' + JSON.stringify(st));
+        }
+        assertClean([s, r]);
+        await s.ctx.close();
+        await r.ctx.close();
+      }
+    } finally {
+      for (const key of launched) { await browsers[key].close().catch(() => {}); delete browsers[key]; }
+      server.kill();
+    }
+  },
+
+  // ── Self-healing: each of these breaks a running transfer on purpose ──
+
+  // The direct connection breaks in the middle of a file: QSend reconnects
+  // through the server relay by itself and continues from the same byte.
+  async healdirect() {
+    const files = [makeFile('heal-direct.bin', 160 * 1024 * 1024 + 7)];
+    const s = await peer('sender', 'sender');
+    const r = await peer('receiver', 'receiver');
+    const link = await startSender(s, files, pageFor({ transport: 'ws' }), true);
+    await r.page.goto(link);
+    await waitBytes(r, 8 << 20);
+    const at = (await state(r)).bytes;
+    await s.page.evaluate(() => window.__qsend.debug.killDirect());
+    const lines = await expectHealed(s, r, files, 'healdirect');
+    if (!lines.some((l) => /continuing at file 1\/1 from/.test(l))) throw new Error('the transfer restarted instead of continuing');
+    for (const p of [s, r]) await expectServerRelay(p, 'its WebSocket');
+    assertClean([s, r]);
+    log(`    broke after ${(at / 1048576).toFixed(1)} MB, continued through the server relay`);
+    await s.ctx.close();
+    await r.ctx.close();
+  },
+
+  // The sender's server connection drops during a relayed transfer.
+  async healsend() {
+    const files = [makeFile('heal-send.bin', 90 * 1024 * 1024 + 3)];
     const s = await peer('sender', 'sender');
     const r = await peer('receiver', 'receiver');
     const link = await startSender(s, files, withQuery(pageFor({ transport: 'ws' }), 'ice=relay'), true);
     await r.page.goto(link);
-    await waitPhase(r, ['receiving']);
-    await r.page.waitForFunction(() => /\d/.test((document.querySelector('#recv-batches .batch') || {}).textContent || ''), null, { timeout: TIMEOUT });
+    await waitBytes(r, 4 << 20);
     await s.page.evaluate(() => window.__qsend.debug.dropSignal());
-    await waitPhase(s, ['error'], 20000);
-    await waitPhase(r, ['error', 'ended'], 20000);
+    await expectHealed(s, r, files, 'healsend');
+    assertClean([s, r]);
+    await s.ctx.close();
+    await r.ctx.close();
+  },
+
+  // The receiver's server connection drops during a relayed transfer (an iPhone
+  // locking or switching networks): the sender waits for it and continues.
+  async healrecv() {
+    const files = [makeFile('heal-recv.bin', 90 * 1024 * 1024 + 5)];
+    const s = await peer('sender', 'sender');
+    const r = await peer('receiver', 'receiver');
+    const link = await startSender(s, files, withQuery(pageFor({ transport: 'ws' }), 'ice=relay'), true);
+    await r.page.goto(link);
+    await waitBytes(r, 4 << 20);
+    await r.page.evaluate(() => window.__qsend.debug.dropSignal());
+    await expectHealed(s, r, files, 'healrecv');
+    assertClean([s, r]);
+    await s.ctx.close();
+    await r.ctx.close();
+  },
+
+  // Brave-like sender on the HTTPS fallback, iPhone-like receiver on a WebSocket
+  // whose connection drops mid-transfer.
+  async healmixed() {
+    const files = [makeFile('heal-mixed.bin', 60 * 1024 * 1024 + 1)];
+    const s = await peer('sender', 'sender');
+    const r = await peer('receiver', 'receiver');
+    const link = await startSender(s, files, withQuery(pageFor({ transport: 'http' }), 'ice=relay'), true);
+    await r.page.goto(withQuery(link, 'transport=ws'));
+    await waitBytes(r, 4 << 20);
+    await r.page.evaluate(() => window.__qsend.debug.dropSignal());
+    await expectHealed(s, r, files, 'healmixed');
+    assertClean([s, r]);
+    await s.ctx.close();
+    await r.ctx.close();
+  },
+
+  // Data stops arriving although the connection stays "open" (a dead network
+  // path): the sender notices that nothing moves and reconnects.
+  async healstall() {
+    const files = [makeFile('heal-stall.bin', 160 * 1024 * 1024 + 9)];
+    const s = await peer('sender', 'sender');
+    const r = await peer('receiver', 'receiver');
+    const link = await startSender(s, files, withQuery(pageFor({ transport: 'ws' }), 'stall=3000'), true);
+    await r.page.goto(link);
+    await waitBytes(r, 8 << 20);
+    await r.page.evaluate(() => window.__qsend.debug.blackhole());
+    const lines = await expectHealed(s, r, files, 'healstall');
+    if (!lines.some((l) => /no progress for/.test(l))) throw new Error('the stall was not what triggered the reconnect');
+    assertClean([s, r]);
+    await s.ctx.close();
+    await r.ctx.close();
+  },
+
+  // The receiver's first connection silently carries nothing (it opens, but
+  // nothing gets through): the key exchange times out and QSend reconnects.
+  async healfirst() {
+    const files = [makeFile('heal-first.txt', 300 * 1024 + 3)];
+    const s = await peer('sender', 'sender');
+    const r = await peer('receiver', 'receiver');
+    const link = await startSender(s, files, withQuery(pageFor({ transport: 'ws' }), 'hs=3000'));
+    await r.page.goto(withQuery(link, 'blackhole=1'));
+    const lines = await expectHealed(s, r, files, 'healfirst');
+    if (!lines.some((l) => /key exchange|handshake/i.test(l))) throw new Error('the handshake timeout was not what triggered the reconnect');
+    assertClean([s, r]);
+    await s.ctx.close();
+    await r.ctx.close();
+  },
+
+  // Typed code, symbols compared and confirmed, then the connection breaks: it
+  // reconnects without asking anyone to compare symbols again.
+  async healmanual() {
+    const files = [makeFile('heal-manual.bin', 120 * 1024 * 1024 + 11)];
+    const s = await peer('sender', 'sender');
+    const r = await peer('receiver', 'receiver');
+    await startSender(s, files, pageFor({ transport: 'ws' }), true);
+    const { code } = await state(s);
+    await r.page.goto(pageFor({ transport: 'ws' }));
+    await r.page.fill('#code-input', code);
+    await r.page.click('#join-btn');
+    await waitPhase(s, ['confirm']);
+    await waitPhase(r, ['confirm']);
+    await r.page.click('#accept-btn');
+    await s.page.click('#start-btn');
+    await waitBytes(r, 8 << 20);
+    await s.page.evaluate(() => window.__qsend.debug.killDirect());
+    const lines = await expectHealed(s, r, files, 'healmanual');
     for (const p of [s, r]) {
-      const text = (await p.page.textContent('#banner-text').catch(() => '')) || (await p.page.textContent('#status').catch(() => '')) || '';
-      if (/Security check|tampered/i.test(text)) throw new Error(p.name + ' reported a false security alarm: ' + text);
-      log('    ' + p.name + ': ' + text.trim().slice(0, 90));
+      if (!(await logOf(p)).some((l) => /verified by the earlier connection/.test(l))) throw new Error(p.name + ' did not reuse the verified key after reconnecting');
     }
+    if (lines.filter((l) => /security symbols/.test(l)).length > 2) throw new Error('symbols were shown again after reconnecting');
+    assertClean([s, r]);
     await s.ctx.close();
     await r.ctx.close();
   },
@@ -813,7 +1029,7 @@ const scenarios = {
   for (const name of names) {
     const t = Date.now();
     activePeers = [];
-    if (missing.length && ['link', 'manual', 'more', 'resume', 'bye', 'http', 'mixed', 'fallback', 'flaky', 'lostjoin', 'relay', 'srelay', 'srelayhttp', 'srelaymixed', 'srelayrecv', 'srelaydrop', 'iphone'].indexOf(name) !== -1) {
+    if (missing.length && ['link', 'manual', 'more', 'resume', 'bye', 'http', 'mixed', 'fallback', 'flaky', 'lostjoin', 'relay', 'srelay', 'srelayhttp', 'srelaymixed', 'srelayrecv', 'healdirect', 'healsend', 'healrecv', 'healmixed', 'healstall', 'healfirst', 'healmanual', 'nortc', 'nortcrecv', 'noaddr', 'iphone'].indexOf(name) !== -1) {
       log(`  - ${name} skipped (no WebRTC in ${missing.join(', ')})`);
       continue;
     }

@@ -20,7 +20,7 @@
   // 1. CONFIG
   // ════════════════════════════════════════════════════════════════
 
-  const VERSION = '2.0.4';
+  const VERSION = '2.0.5';
   const PROTO = 2; // wire protocol: both devices must speak the same one
 
   // Production signaling server (Cloudflare Worker in server/).
@@ -38,10 +38,15 @@
     RESUME_TRIES: 7,          // reconnect attempts after the server connection drops
     P2P_ATTEMPT: 20000,       // ms per connection attempt
     P2P_RELAY_AFTER: 10000,   // ms to try a direct connection before using the server relay
+    NO_ADDR_GRACE: 3000,      // ms a device without addresses of its own waits to be reached anyway
     P2P_ATTEMPTS: 3,          // attempts before giving up
     ICE_GRACE: 6000,          // ms of "disconnected" before an ICE restart
-    HANDSHAKE: 20000,         // ms for the encryption handshake
+    HANDSHAKE: 15000,         // ms for the encryption handshake
     WAIT_HINT: 20000,         // ms before the receiver gets a "still waiting" hint
+    STALL: 20000,             // ms with data outstanding but no progress: the connection is stuck
+    RECOVER_MAX: 5,           // automatic reconnects in a row before giving up
+    RECOVER_WAIT: 60000,      // receiver: ms to wait for the sender to reconnect
+    RESUME_WAIT: 15000,       // ms for the receiver to say where an interrupted batch stopped
   };
 
   const X = {
@@ -75,6 +80,19 @@
   // from a given network). Only the device that opens the page with it is
   // affected; the share link does not carry it.
   const FORCE_RELAY = new URLSearchParams(location.search).get('ice') === 'relay';
+  // WebRTC can be switched off (iPhone Lockdown Mode, Firefox's media.peerconnection.enabled,
+  // privacy extensions). Then everything goes through the server relay instead.
+  const HAS_RTC = typeof RTCPeerConnection === 'function' && !!(RTCPeerConnection.prototype && RTCPeerConnection.prototype.createDataChannel);
+
+  // Tests on localhost can shorten timeouts and make the first connection of a
+  // receiver silently drop everything (?stall=ms&hs=ms&blackhole=1).
+  const TEST = { blackholeFirst: false };
+  if (LOCAL) {
+    const q = new URLSearchParams(location.search);
+    if (Number(q.get('stall')) > 0) T.STALL = Number(q.get('stall'));
+    if (Number(q.get('hs')) > 0) T.HANDSHAKE = Number(q.get('hs'));
+    TEST.blackholeFirst = q.get('blackhole') === '1';
+  }
 
   // Base URL of the server's HTTPS endpoints (fallback transport).
   const HTTP_BASE = (function () {
@@ -339,8 +357,8 @@
       // server relay
       this.serverRelay = false;  // the server can carry data when there is no direct connection
       this.relayCh = null;
-      this.relayEarly = [];      // relay data that arrived just before its channel
       this.relayPollCtrl = null;
+      this.relayUploadCtrl = null;
     }
 
     on(type, fn) {
@@ -794,21 +812,21 @@
     // ── Server relay plumbing (used by RelayChannel) ───────────────
 
     onRelayData(buf) {
+      // The server announces a relay ("relay-open") before its data, so data that
+      // finds no channel belongs to a relay that is already gone: drop it.
       if (this.relayCh) this.relayCh.receive(buf);
-      else if (this.relayEarly.length < 512) this.relayEarly.push(buf);
     }
 
     attachRelay(ch) {
       this.relayCh = ch;
-      const early = this.relayEarly;
-      this.relayEarly = [];
-      for (const b of early) if (this.relayCh === ch) ch.receive(b);
     }
 
     detachRelay(ch) {
       if (this.relayCh !== ch) return;
       this.relayCh = null;
-      if (this.relayPollCtrl) { try { this.relayPollCtrl.abort(); } catch (e) { /* ignore */ } }
+      for (const c of [this.relayPollCtrl, this.relayUploadCtrl]) {
+        if (c) { try { c.abort(); } catch (e) { /* ignore */ } }
+      }
     }
 
     /** WebSocket transport: one binary message. False when the socket isn't usable. */
@@ -826,10 +844,18 @@
       return this.ws ? this.ws.bufferedAmount : 0;
     }
 
+    /** Messages sent now go out right away (not queued while reconnecting). */
+    isUp() {
+      if (this.closed || this.fatal) return false;
+      if (this.transport === 'http') return !!this.token;
+      return !!(this.ws && this.ws.readyState === WebSocket.OPEN && this.ready);
+    }
+
     /** HTTPS transport: POST to /h/<path>; resolves {json} or {buf} (binary relay data). */
     async relayFetch(path, body, timeoutMs, isPoll) {
       const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
       if (isPoll) this.relayPollCtrl = ctrl;
+      else this.relayUploadCtrl = ctrl;
       const timer = setTimeout(() => { if (ctrl) ctrl.abort(); }, timeoutMs);
       try {
         const res = await fetch(HTTP_BASE + '/h/' + path, {
@@ -861,6 +887,7 @@
       } finally {
         clearTimeout(timer);
         if (isPoll && this.relayPollCtrl === ctrl) this.relayPollCtrl = null;
+        if (!isPoll && this.relayUploadCtrl === ctrl) this.relayUploadCtrl = null;
       }
     }
 
@@ -1009,7 +1036,7 @@
         const c = e.candidate;
         if (!c) {
           Log.info('p2p', 'local network candidates: ' + Object.keys(counts).map((k) => k + ' ' + counts[k]).join(', '));
-          if (!Object.keys(counts).some((k) => counts[k] > 0)) this.noCandidates();
+          if (!Object.keys(counts).some((k) => counts[k] > 0)) this.noCandidates(pc, nid);
           return;
         }
         if (!c.candidate) return; // end-of-candidates marker
@@ -1070,7 +1097,7 @@
       if (this.nid !== nid) return;
       await pc.setLocalDescription(answer);
       if (this.nid !== nid) return;
-      this.signal.send({ type: 'answer', nid, sdp: { type: 'answer', sdp: pc.localDescription.sdp } });
+      this.signal.send({ type: 'answer', nid, sdp: { type: 'answer', sdp: pc.localDescription.sdp }, app: VERSION });
       this.localReady = true;
       this.flushLocal();
     }
@@ -1160,14 +1187,29 @@
       else this.start(reason);
     }
 
-    /** No candidates at all (blocked WebRTC, relay-only policy without a relay): nothing to try. */
-    noCandidates() {
-      Log.warn('p2p', 'this device offered no network addresses, so a direct connection is impossible');
-      if (this.role === 'sender') {
-        if (this.relayable()) this.giveUp('no network addresses on this device');
-      } else {
-        this.signal.send({ type: 'ice', nid: this.nid, restart: true, why: 'no-candidates' });
+    /**
+     * This device gathered no addresses of its own (WebRTC limited to proxies, "public interface
+     * only" while STUN is blocked, relay-only without a relay). A direct connection can still come
+     * up: the other device may reach this one with its connectivity checks (a peer-reflexive
+     * address). Give that a moment, then use the server relay instead of waiting the full 10 s.
+     */
+    noCandidates(pc, nid) {
+      const reached = () => this.isOpen() || (this.pc === pc && ['connected', 'completed'].indexOf(pc.iceConnectionState) !== -1);
+      if (reached()) {
+        Log.info('p2p', 'this device offered no network addresses of its own, but the other device reached it');
+        return;
       }
+      Log.warn('p2p', 'this device offered no network addresses of its own — waiting briefly to be reached');
+      clearTimeout(this.noAddrTimer);
+      this.noAddrTimer = setTimeout(() => {
+        if (this.closed || this.nid !== nid || this.pc !== pc || reached()) return;
+        Log.warn('p2p', 'no direct connection is possible from this device');
+        if (this.role === 'sender') {
+          if (this.relayable()) this.giveUp('no network addresses on this device');
+        } else {
+          this.signal.send({ type: 'ice', nid: this.nid, restart: true, why: 'no-candidates' });
+        }
+      }, FORCE_RELAY ? 0 : T.NO_ADDR_GRACE); // relay-only (?ice=relay) never connects directly
     }
 
     /** Sender: stop trying to connect directly and hand over to the server relay. */
@@ -1314,6 +1356,7 @@
     teardownPc() {
       clearTimeout(this.timer);
       clearTimeout(this.graceTimer);
+      clearTimeout(this.noAddrTimer);
       const dc = this.dc;
       const pc = this.pc;
       this.dc = null;
@@ -1588,6 +1631,13 @@
       this.dc = opts.dc;
       this.role = opts.role;
       this.secret = opts.secret || null;
+      // {key, tag} from an earlier, verified connection of this session: if both
+      // devices still have it, it authenticates this handshake like the link
+      // secret does, so the symbols don't have to be compared again.
+      this.resume = opts.resume || null;
+      this.usedResume = false;
+      this.nextResume = null;
+      this.blackhole = false; // tests: ignore everything that arrives
       this.cb = opts;
       this.state = 'init';
       this.rx = Promise.resolve();
@@ -1600,6 +1650,7 @@
 
     start() {
       this.dc.onmessage = (e) => {
+        if (this.blackhole) return;
         const data = e.data;
         this.rx = this.rx.then(() => this.receive(data)).catch((err) => this.fail(err));
       };
@@ -1610,7 +1661,7 @@
       this.keysReady.then(async () => {
         if (this.role !== 'sender') return;
         const commit = new Uint8Array(await subtle.digest('SHA-256', this.pub));
-        this.sendJson({ t: 'hello', proto: PROTO, app: VERSION, role: 'sender', commit: b64u(commit) });
+        this.sendJson({ t: 'hello', proto: PROTO, app: VERSION, role: 'sender', commit: b64u(commit), rt: this.resume ? this.resume.tag : null });
       }).catch((err) => this.fail(err));
       this.timer = setTimeout(() => {
         if (this.state !== 'ready' && this.state !== 'failed' && this.state !== 'closed') this.fail(new QError('handshake-timeout'));
@@ -1666,11 +1717,13 @@
         if (this.role === 'receiver') {
           if (msg.role !== 'sender' || typeof msg.commit !== 'string') throw new QError('protocol');
           this.peerCommit = unb64u(msg.commit);
-          this.sendJson({ t: 'hello', proto: PROTO, app: VERSION, role: 'receiver', pub: b64u(this.pub), keyed: !!this.secret });
+          this.usedResume = this.sameResume(msg.rt);
+          this.sendJson({ t: 'hello', proto: PROTO, app: VERSION, role: 'receiver', pub: b64u(this.pub), keyed: !!this.secret, rt: this.resume ? this.resume.tag : null });
         } else {
           if (msg.role !== 'receiver' || typeof msg.pub !== 'string') throw new QError('protocol');
           this.peerPub = checkPub(unb64u(msg.pub));
-          this.keyed = msg.keyed === true;
+          this.usedResume = this.sameResume(msg.rt);
+          this.keyed = this.usedResume || msg.keyed === true;
           this.sendJson({ t: 'reveal', pub: b64u(this.pub) });
           await this.deriveKeys(this.pub, this.peerPub);
         }
@@ -1683,11 +1736,16 @@
         const digest = new Uint8Array(await subtle.digest('SHA-256', peerPub));
         if (!equalBytes(digest, this.peerCommit)) throw new QError('auth', null, 'commitment mismatch');
         this.peerPub = peerPub;
-        this.keyed = !!this.secret;
+        this.keyed = this.usedResume || !!this.secret;
         await this.deriveKeys(peerPub, this.pub);
         return;
       }
       throw new QError('protocol', null, 'unexpected handshake message ' + msg.t);
+    }
+
+    /** Both devices kept the same resume key (they announce a hash of it, never the key). */
+    sameResume(peerTag) {
+      return !!(this.resume && typeof peerTag === 'string' && peerTag === this.resume.tag);
     }
 
     async deriveKeys(senderPub, receiverPub) {
@@ -1695,7 +1753,7 @@
       const shared = await subtle.deriveBits({ name: 'ECDH', public: peerKey }, this.kp.privateKey, 256);
       const transcript = new Uint8Array(await subtle.digest('SHA-256', concatBytes(te.encode('QSend v2 transcript'), senderPub, receiverPub)));
       const ikm = await subtle.importKey('raw', shared, 'HKDF', false, ['deriveKey', 'deriveBits']);
-      const salt = this.keyed ? this.secret : new Uint8Array(32);
+      const salt = this.usedResume ? this.resume.key : this.keyed ? this.secret : new Uint8Array(32);
       const aesKey = (label) => subtle.deriveKey(
         { name: 'HKDF', hash: 'SHA-256', salt, info: concatBytes(te.encode(label), transcript) },
         ikm, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'],
@@ -1710,6 +1768,13 @@
       ));
       const n = (sasBits[0] << 16) | (sasBits[1] << 8) | sasBits[2];
       this.sas = [18, 12, 6, 0].map((shift) => SAS_SYMBOLS[(n >> shift) & 63]);
+      // Key for authenticating later reconnects of this session (kept only once it is verified).
+      const resumeKey = new Uint8Array(await subtle.deriveBits(
+        { name: 'HKDF', hash: 'SHA-256', salt, info: concatBytes(te.encode('QSend v2 resume'), transcript) },
+        ikm, 128,
+      ));
+      const tag = new Uint8Array(await subtle.digest('SHA-256', concatBytes(te.encode('QSend v2 resume tag'), resumeKey)));
+      this.nextResume = { key: resumeKey, tag: b64u(tag.subarray(0, 12)) };
       this.kp = null; // forget the private key
       this.state = 'keyed';
       await this.sendControl({ t: 'confirm' });
@@ -1720,7 +1785,7 @@
       if (this.state !== 'keyed' || !this.peerConfirmed) return;
       this.state = 'ready';
       clearTimeout(this.timer);
-      this.cb.onReady({ keyed: this.keyed, sas: this.sas, peerApp: this.peerApp });
+      this.cb.onReady({ keyed: this.keyed, sas: this.sas, peerApp: this.peerApp, resumed: this.usedResume, resume: this.nextResume });
     }
 
     sendJson(obj) {
@@ -1754,7 +1819,7 @@
       const q = err instanceof QError ? err : new QError('protocol', null, err && err.message);
       this.state = 'failed';
       clearTimeout(this.timer);
-      if (q.code !== 'peer-abort') {
+      if (q.code !== 'peer-abort' && q.code !== 'handshake-timeout' && q.code !== 'closed') {
         try { this.sendJson({ t: 'abort', reason: q.code }); } catch (e) { /* ignore */ }
       }
       this.cb.onError(q);
@@ -1789,8 +1854,10 @@
       this.chunk = chunk;
       this.sent = 0;
       this.acked = 0;
+      this.lastAckAt = Date.now();
       this.waiters = [];
       this.batches = {};
+      this.have = null;
       this.cancelled = false;
       dc.bufferedAmountLowThreshold = X.LOW;
       dc.addEventListener('bufferedamountlow', () => this.wake());
@@ -1816,28 +1883,50 @@
       }
       if (this.cancelled) throw new QError('cancelled');
       if (this.dc.readyState !== 'open') throw new QError('closed');
+      if (this.sent === this.acked) this.lastAckAt = Date.now(); // nothing outstanding until now
     }
 
-    /** files: File[]; view: UI callbacks. Resolves once the receiver has stored every file. */
-    async send(files, view) {
-      const id = randId();
-      const list = files.map((f, i) => ({
-        i,
-        name: f.name || 'file-' + (i + 1),
-        size: f.size,
-        type: f.type || 'application/octet-stream',
-        lastModified: f.lastModified || Date.now(),
-      }));
-      const total = list.reduce((a, f) => a + f.size, 0);
+    /** Data has been waiting for an acknowledgement for too long: the connection is stuck. */
+    stalled() {
+      return !this.cancelled && this.sent > this.acked && Date.now() - this.lastAckAt > T.STALL;
+    }
+
+    /**
+     * Sends a batch {id, files, list, total, view} and resolves once the receiver
+     * has stored every file. With resume (after a reconnect), the receiver first
+     * says how far it got, and the batch continues from that file and byte.
+     */
+    async run(batch, resume) {
       const done = deferred();
-      this.batches[id] = { done, view };
-      await this.chan.sendControl({ t: 'meta', batch: id, files: list, total });
-      let batchSent = 0;
-      for (let i = 0; i < files.length; i++) {
+      done.promise.catch(() => {}); // may be cancelled before anyone waits for it
+      this.batches[batch.id] = { done, batch };
+      if (resume) {
+        this.have = deferred();
+        this.have.promise.catch(() => {});
+      }
+      await this.chan.sendControl({ t: 'meta', batch: batch.id, files: batch.list, total: batch.total, resume: !!resume });
+      let from = { i: 0, bytes: 0 };
+      if (resume) {
+        const timer = setTimeout(() => { if (this.have) this.have.reject(new QError('stalled', null, 'no answer to the resume request')); }, T.RESUME_WAIT);
+        try {
+          from = await this.have.promise;
+        } finally {
+          clearTimeout(timer);
+          this.have = null;
+        }
+        Log.info('transfer', 'continuing at file ' + Math.min(from.i + 1, batch.files.length) + '/' + batch.files.length + (from.bytes ? ' from ' + fmtBytes(from.bytes) : ''));
+      }
+      const { files, view } = batch;
+      let batchSent = from.bytes;
+      for (let k = 0; k < from.i; k++) {
+        batchSent += files[k].size;
+        view.fileDelivered(k);
+      }
+      for (let i = from.i; i < files.length; i++) {
         const file = files[i];
         view.fileStart(i);
-        await this.chan.sendControl({ t: 'file', batch: id, i });
-        let off = 0;
+        let off = i === from.i ? from.bytes : 0;
+        await this.chan.sendControl({ t: 'file', batch: batch.id, i, offset: off });
         while (off < file.size) {
           const end = Math.min(off + X.READ, file.size);
           let block = null;
@@ -1858,14 +1947,14 @@
             await this.chan.sendData(piece);
             this.sent += piece.length;
             batchSent += piece.length;
-            view.progress(i, off + p + piece.length, batchSent, total);
+            view.progress(i, off + p + piece.length, batchSent, batch.total);
           }
           off = end;
         }
-        await this.chan.sendControl({ t: 'eof', batch: id, i, size: file.size });
+        await this.chan.sendControl({ t: 'eof', batch: batch.id, i, size: file.size });
         view.fileSent(i);
       }
-      await this.chan.sendControl({ t: 'end', batch: id });
+      await this.chan.sendControl({ t: 'end', batch: batch.id });
       view.allSent();
       return done.promise;
     }
@@ -1874,13 +1963,25 @@
       if (msg.t === 'ack') {
         if (typeof msg.bytes === 'number' && msg.bytes > this.acked) {
           this.acked = msg.bytes;
+          this.lastAckAt = Date.now();
           this.wake();
         }
         return;
       }
       const b = this.batches[msg.batch];
       if (!b) return;
-      if (msg.t === 'got') b.view.fileDelivered(msg.i);
+      if (msg.t === 'have') {
+        const n = b.batch.files.length;
+        const i = Number(msg.i);
+        const bytes = Number(msg.bytes);
+        const ok = Number.isInteger(i) && i >= 0 && i <= n && Number.isFinite(bytes) && bytes >= 0 && (i < n ? bytes <= b.batch.files[i].size : bytes === 0);
+        if (this.have) {
+          if (ok) this.have.resolve({ i, bytes });
+          else this.have.reject(new QError('protocol', null, 'bad resume point'));
+        }
+        return;
+      }
+      if (msg.t === 'got') b.batch.view.fileDelivered(msg.i);
       else if (msg.t === 'done') {
         delete this.batches[msg.batch];
         b.done.resolve();
@@ -1890,6 +1991,7 @@
     cancel() {
       this.cancelled = true;
       this.wake();
+      if (this.have) this.have.reject(new QError('cancelled'));
       for (const id of Object.keys(this.batches)) this.batches[id].done.reject(new QError('cancelled'));
       this.batches = {};
     }
@@ -1899,19 +2001,62 @@
     constructor(chan, view) {
       this.chan = chan;
       this.view = view;
-      this.total = 0;
+      this.total = 0;       // bytes received over the current connection (acknowledgements)
       this.lastAck = 0;
+      this.lastAckAt = 0;
+      this.lastDataAt = Date.now();
       this.batch = null;
       this.cur = null;
     }
 
+    /** A new connection of the same session: batches and partly received files carry over. */
+    attach(chan) {
+      this.chan = chan;
+      this.total = 0;
+      this.lastAck = 0;
+      this.lastDataAt = Date.now();
+    }
+
+    detach() {
+      this.chan = null;
+    }
+
+    idleFor() {
+      return Date.now() - this.lastDataAt;
+    }
+
     reply(msg) {
-      this.chan.sendControl(msg).catch(() => {});
+      if (this.chan) this.chan.sendControl(msg).catch(() => {});
+    }
+
+    resetFile(f) {
+      if (!f || f.file) return;
+      this.batch.received -= f.received;
+      f.received = 0;
+      f.parts = [];
+      f.partBytes = 0;
+      f.slabs = [];
     }
 
     onControl(msg) {
       switch (msg.t) {
         case 'meta': {
+          this.lastDataAt = Date.now();
+          if (msg.resume && this.batch && this.batch.id === msg.batch) {
+            // The sender reconnected: tell it which file (and byte) to continue from.
+            const files = this.batch.files;
+            let k = 0;
+            while (k < files.length && files[k].file) k++;
+            const f = files[k];
+            let bytes = 0;
+            if (f && this.cur === f) bytes = f.received; // what arrived so far is a complete prefix
+            else if (f) this.resetFile(f);
+            this.cur = null;
+            this.reply({ t: 'have', batch: msg.batch, i: k, bytes });
+            Log.info('transfer', 'the sender continues at file ' + Math.min(k + 1, files.length) + '/' + files.length + (bytes ? ' from ' + fmtBytes(bytes) : ''));
+            this.view.resumed(this.batch);
+            return;
+          }
           if (!Array.isArray(msg.files) || msg.files.length > 10000) throw new QError('protocol');
           const files = msg.files.map((f, i) => {
             const size = Number(f.size);
@@ -1930,13 +2075,20 @@
               url: null,
             };
           });
-          this.batch = { id: msg.batch, files, total: files.reduce((a, f) => a + f.size, 0), received: 0 };
+          this.batch = { id: msg.batch, files, total: files.reduce((a, f) => a + f.size, 0), received: 0, finished: false };
+          this.cur = null;
           this.view.batch(this.batch);
+          if (msg.resume) this.reply({ t: 'have', batch: msg.batch, i: 0, bytes: 0 });
           return;
         }
         case 'file': {
           const f = this.batch && this.batch.files[msg.i];
-          if (!f || msg.batch !== this.batch.id) throw new QError('protocol');
+          if (!f || msg.batch !== this.batch.id || f.file) throw new QError('protocol');
+          const offset = Number(msg.offset) || 0;
+          if (offset !== f.received) {
+            if (offset !== 0) throw new QError('protocol', null, 'continues at ' + offset + ' but ' + f.received + ' bytes arrived');
+            this.resetFile(f);
+          }
           this.cur = f;
           this.view.fileStart(f);
           return;
@@ -1949,7 +2101,10 @@
           this.lastAck = this.total;
           this.reply({ t: 'ack', bytes: this.total });
           this.reply({ t: 'done', batch: this.batch.id });
-          this.view.batchDone(this.batch);
+          if (!this.batch.finished) {
+            this.batch.finished = true;
+            this.view.batchDone(this.batch);
+          }
           return;
         default:
           return;
@@ -1957,6 +2112,7 @@
     }
 
     onData(buf) {
+      this.lastDataAt = Date.now();
       const f = this.cur;
       if (!f) throw new QError('protocol', null, 'data outside a file');
       f.parts.push(buf);
@@ -1966,8 +2122,11 @@
       this.total += buf.byteLength;
       if (f.received > f.size) throw new QError('protocol', null, 'more data than announced');
       if (f.partBytes >= X.SLAB) this.consolidate(f);
-      if (this.total - this.lastAck >= X.ACK) {
+      // Every 1 MiB, and at least every 2 s on slow links (so a slow transfer never looks stuck).
+      const now = Date.now();
+      if (this.total - this.lastAck >= X.ACK || now - this.lastAckAt > 2000) {
         this.lastAck = this.total;
+        this.lastAckAt = now;
         this.reply({ t: 'ack', bytes: this.total });
       }
       this.view.progress(f, this.batch);
@@ -2361,13 +2520,25 @@
     pastedSecret: null,
     route: null,       // how the devices are connected (direct / local network / relay)
     relay: null,       // RelayChannel while the data goes through the server
-    peerApp: null,     // sender: the receiver's QSend version
+    peerApp: null,     // the other device's QSend version, once known
+    // Automatic recovery (see connectionLost)
+    batch: null,       // sender: the batch being sent, kept across reconnects
+    confirmed: false,  // the other device is verified (link secret, or both confirmed the symbols)
+    resume: null,      // {key, tag}: authenticates reconnects of this session
+    pendingResume: null,
+    recover: { count: 0, timer: null, readyAt: 0 },
+    preferRelay: false, // after a broken connection, reconnect through the server relay
+    chanRef: null,     // id of the current connection (WebRTC nid or relay rid)
+    peerOnline: true,
+    sessionGone: false,
+    watchdog: null,
   };
 
   // Phases
   //   sender:   idle → creating → waiting → connecting → securing → [confirm] → sending ⇄ linked
   //   receiver: idle → joining → connecting → securing → [confirm] → ready → receiving ⇄ received
   //   both:     → ended | error
+  //   A broken connection goes back to "connecting" and heals itself (connectionLost).
   const SEND_CAN_ADD = ['waiting', 'confirm', 'sending', 'linked'];
 
   function setPhase(p) {
@@ -2428,7 +2599,8 @@
 
   /** Sender: may the data go through the server when there is no direct connection? */
   function canRelay() {
-    return !!(S.mode === 'send' && S.signal && S.signal.serverRelay && versionAtLeast(S.peerApp, '2.0.4'));
+    // An unknown version is assumed to be current (the version can arrive late, e.g. after a reconnect).
+    return !!(S.mode === 'send' && S.signal && S.signal.serverRelay && (!S.peerApp || versionAtLeast(S.peerApp, '2.0.4')));
   }
 
   // ── Sender ─────────────────────────────────────────────────────
@@ -2469,6 +2641,7 @@
       UI.status('Waiting for the other device… keep this page open.');
       setPhase('waiting');
       Wake.on();
+      startWatchdog();
     } catch (e) {
       if (S.signal === sig || !S.signal) fail(e);
     }
@@ -2476,15 +2649,40 @@
 
   function onPeerJoined(msg) {
     if (msg && typeof msg.app === 'string') S.peerApp = msg.app;
+    S.peerOnline = true;
     if (S.mode !== 'send' || ['waiting', 'connecting'].indexOf(S.phase) === -1) return;
-    if (isP2POpen() || S.relay) return;
+    if (isP2POpen() || S.relay || S.chan) return;
     Log.info('session', 'receiver ' + (msg && msg.resumed ? 'is back' : 'joined') + (msg && msg.app ? ' (QSend ' + msg.app + ')' : ''));
+    UI.status(S.recover.count
+      ? 'The receiving device is back — reconnecting…'
+      : 'Receiver found — opening a direct, encrypted connection…');
+    connectToPeer(msg && msg.resumed ? 'receiver is back' : 'receiver joined');
+  }
+
+  /** Sender: (re)connect to the receiver — directly, or through the server relay after a failure. */
+  function connectToPeer(reason) {
+    if (S.mode !== 'send' || !S.signal || S.sessionGone || isP2POpen() || S.relay || S.chan) return;
+    if (['waiting', 'connecting'].indexOf(S.phase) === -1) return;
+    clearTimeout(S.recover.timer);
+    if (!S.signal.isUp()) { // the server connection is coming back: try again then
+      S.recover.timer = setTimeout(() => connectToPeer(reason), 1000);
+      return;
+    }
     setPhase('connecting');
-    UI.conn('wait', 'Connecting…');
-    UI.status('Receiver found — opening a direct, encrypted connection…');
+    UI.conn('wait', S.recover.count ? 'Reconnecting…' : 'Connecting…');
+    if ((S.preferRelay || !HAS_RTC) && canRelay()) {
+      startRelay(HAS_RTC ? reason : 'WebRTC is turned off in this browser');
+      return;
+    }
+    if (!HAS_RTC) {
+      fail(new QError('server', IOS
+        ? 'WebRTC is turned off in this browser and the other device can’t use the QSend server relay. Update QSend on both devices, or if Lockdown Mode is on, exclude this site: Settings → Privacy & Security → Lockdown Mode → Configure Web Browsing.'
+        : 'WebRTC is turned off in this browser and the other device can’t use the QSend server relay. Reload QSend on both devices, or turn WebRTC back on.'));
+      return;
+    }
     const link = ensureLink('sender');
     link.attempt = 0;
-    link.start('receiver joined');
+    link.start(reason);
   }
 
   function startTransferClicked() {
@@ -2493,48 +2691,75 @@
     render();
     if (S.peerOk) {
       UI.confirmed('send-verify', S.sas);
+      confirmSession(S.pendingResume);
       startSending();
     } else {
       UI.status('Waiting for the receiving device to confirm the symbols too…');
     }
   }
 
+  function newBatch(files) {
+    const pl = ProgressList('send-batches', files);
+    return {
+      id: randId(),
+      files,
+      list: files.map((f, i) => ({
+        i,
+        name: f.name || 'file-' + (i + 1),
+        size: f.size,
+        type: f.type || 'application/octet-stream',
+        lastModified: f.lastModified || Date.now(),
+      })),
+      total: files.reduce((a, f) => a + f.size, 0),
+      pl,
+      view: {
+        fileStart: (i) => pl.setState(i, 'active', '0%'),
+        progress: (i, fileBytes, allBytes) => pl.set(i, fileBytes, allBytes),
+        fileSent: (i) => pl.setState(i, 'active', 'Sent — confirming…'),
+        fileDelivered: (i) => pl.setState(i, 'done', 'Delivered ✓'),
+        allSent: () => UI.status('All data sent — waiting for the receiver to confirm…'),
+      },
+    };
+  }
+
   async function startSending() {
     if (!S.out || S.sending) return;
-    if (!S.files.length) {
-      setPhase('linked');
-      UI.status('Connected securely — add files to send them.', 'ok');
-      return;
+    const resume = !!S.batch; // a batch that a broken connection interrupted
+    if (!resume) {
+      if (!S.files.length) {
+        S.recover.count = 0;
+        setPhase('linked');
+        UI.status('Connected securely — add files to send them.', 'ok');
+        return;
+      }
+      S.batch = newBatch(S.files);
+      S.files = [];
     }
-    const files = S.files;
-    S.files = [];
+    const batch = S.batch;
+    const out = S.out;
     S.sending = true;
     setPhase('sending');
-    UI.status('Sending… keep QSend open on both devices until it finishes.');
+    UI.status(resume ? 'Reconnected — continuing the transfer…' : 'Sending… keep QSend open on both devices until it finishes.');
     Wake.on();
-    const pl = ProgressList('send-batches', files);
-    const view = {
-      fileStart: (i) => pl.setState(i, 'active', '0%'),
-      progress: (i, fileBytes, allBytes) => pl.set(i, fileBytes, allBytes),
-      fileSent: (i) => pl.setState(i, 'active', 'Sent — confirming…'),
-      fileDelivered: (i) => pl.setState(i, 'done', 'Delivered ✓'),
-      allSent: () => UI.status('All data sent — waiting for the receiver to confirm…'),
-    };
     try {
-      await S.out.send(files, view);
-      const bytes = files.reduce((a, f) => a + f.size, 0);
-      pl.finish(fmtBytes(bytes) + ' delivered ✓');
-      Log.info('transfer', 'delivered ' + files.length + ' file(s), ' + fmtBytes(bytes));
+      await out.run(batch, resume && versionAtLeast(S.peerApp, '2.0.5'));
+      if (S.out !== out || S.batch !== batch) return;
+      S.batch = null;
       S.sending = false;
+      S.recover.count = 0;
+      batch.pl.finish(fmtBytes(batch.total) + ' delivered ✓');
+      Log.info('transfer', 'delivered ' + batch.files.length + ' file(s), ' + fmtBytes(batch.total));
       if (S.files.length) {
         setTimeout(startSending, 0); // files added while this batch was going
         return;
       }
       setPhase('linked');
-      UI.status('Done — ' + (files.length === 1 ? 'the file' : 'all ' + files.length + ' files') + ' arrived intact. Add more files to send them over the same connection.', 'ok');
+      UI.status('Done — ' + (batch.files.length === 1 ? 'the file' : 'all ' + batch.files.length + ' files') + ' arrived intact. Add more files to send them over the same connection.', 'ok');
       Wake.off();
     } catch (e) {
+      if (S.out !== out) return; // a newer connection took over and continues the batch
       S.sending = false;
+      if (e && (e.code === 'closed' || e.code === 'stalled') && connectionLost(e.detail || e.message)) return;
       if (S.phase !== 'error' && S.phase !== 'ended' && S.mode) fail(e);
     }
   }
@@ -2550,10 +2775,13 @@
     setPhase('joining');
     UI.conn('wait', 'Connecting…');
     const sig = wireSignal(new Signal(SIGNAL_URL));
-    ensureLink('receiver');
+    if (HAS_RTC) ensureLink('receiver');
     try {
       const msg = await sig.start('recv', code);
       if (S.signal !== sig) return;
+      startWatchdog();
+      if (msg.peer === false) S.peerOnline = false;
+      if (S.phase !== 'joining') return; // the connection is already being set up
       setPhase('connecting');
       UI.status(msg.peer === false
         ? 'Joined — the sending device seems to be offline. Waiting for it to come back…'
@@ -2576,6 +2804,7 @@
   function acceptClicked() {
     if (S.mode !== 'recv' || S.phase !== 'confirm' || !S.chan) return;
     S.accepted = true;
+    confirmSession(S.pendingResume);
     S.chan.sendControl({ t: 'accept' }).catch(() => {});
     UI.confirmed('recv-verify', S.sas);
     setPhase('ready');
@@ -2592,6 +2821,12 @@
         Wake.on();
         pl = ProgressList('recv-batches', batch.files);
       },
+      resumed() {
+        clearTimeout(S.waitTimer);
+        setPhase('receiving');
+        UI.status('Reconnected — continuing the transfer… keep QSend open until it finishes.');
+        Wake.on();
+      },
       fileStart(f) { pl.setState(f.i, 'active', '0%'); },
       progress(f, batch) { pl.set(f.i, f.received, batch.received); },
       fileDone(f) {
@@ -2601,6 +2836,7 @@
         if (!IOS) saveFile(f); // desktop & Android: straight to Downloads
       },
       batchDone(batch) {
+        S.recover.count = 0;
         pl.finish(fmtBytes(batch.total) + ' received ✓');
         setPhase('received');
         Wake.off();
@@ -2654,7 +2890,27 @@
     S.signal = sig;
     const mine = () => S.signal === sig;
     const forward = (msg) => { if (mine() && S.link) S.link.handle(msg); };
-    sig.on('offer', forward).on('answer', forward).on('ice', forward);
+    sig.on('offer', (m) => {
+      if (!mine()) return;
+      if (m && typeof m.app === 'string') S.peerApp = m.app;
+      if (!HAS_RTC) { // can't answer: ask the sender to switch to the server relay right away
+        if (S.mode === 'recv' && m && m.nid) sig.send({ type: 'ice', nid: m.nid, restart: true, why: 'no-webrtc' });
+        return;
+      }
+      // After a relay or a broken connection the receiver has no WebRTC link: a new offer means "reconnect".
+      if (S.mode === 'recv' && !S.link && ['idle', 'ended', 'error'].indexOf(S.phase) === -1) ensureLink('receiver');
+      forward(m);
+    });
+    sig.on('answer', (m) => {
+      if (!mine()) return;
+      if (m && typeof m.app === 'string') S.peerApp = m.app;
+      forward(m);
+    });
+    sig.on('ice', (m) => {
+      if (!mine()) return;
+      if (m && m.lost) onPeerLostChannel(m);
+      else forward(m);
+    });
     sig.on('peer-joined', (m) => { if (mine()) onPeerJoined(m); });
     sig.on('peer-disconnected', () => { if (mine()) onPeerLeftServer(); });
     sig.on('description', () => { if (mine()) fail(new QError('legacy')); });
@@ -2665,6 +2921,7 @@
     });
     sig.on('resumed', (m) => {
       if (!mine()) return;
+      if (typeof m.peer === 'boolean') S.peerOnline = m.peer;
       if (S.phase === 'waiting') UI.conn('wait', 'Waiting for receiver');
       if (S.phase === 'connecting' && !isP2POpen()) UI.conn('wait', 'Connecting…');
       if (S.mode === 'send' && m.peer && ['waiting', 'connecting'].indexOf(S.phase) !== -1 && !isP2POpen()) onPeerJoined({ resumed: true });
@@ -2715,8 +2972,10 @@
   function onRelayOpen(m) {
     if (S.mode !== 'recv' || !m || typeof m.rid !== 'string' || !/^[\w-]{8,32}$/.test(m.rid)) return;
     if (S.relay && S.relay.rid === m.rid) return;
-    if (['connecting', 'securing', 'confirm', 'ready', 'received'].indexOf(S.phase) === -1) return;
-    Log.info('relay', 'the sender could not connect directly — continuing through the QSend server');
+    if (['joining', 'connecting', 'securing', 'confirm', 'ready', 'receiving', 'received'].indexOf(S.phase) === -1) return;
+    Log.info('relay', S.chan || S.recover.count
+      ? 'the sender reconnected through the QSend server'
+      : 'the sender could not connect directly — continuing through the QSend server');
     openRelay(m.rid);
   }
 
@@ -2728,6 +2987,10 @@
       old.close();
     }
     const ch = new RelayChannel(S.signal, rid);
+    if (ch.readyState !== 'open') { // died while starting (e.g. the server connection just dropped)
+      if (!connectionLost('the relay could not start')) fail(new QError('closed'));
+      return;
+    }
     S.relay = ch;
     ch.addEventListener('close', () => {
       if (S.relay !== ch) return;
@@ -2740,7 +3003,26 @@
 
   function onChannelOpen(dc, pc) {
     clearTimeout(S.waitTimer);
-    if (S.chan) S.chan.close();
+    clearTimeout(S.recover.timer);
+    // A new connection replaces whatever was there (the sender reconnected).
+    if (!dc.isRelay && S.relay) {
+      const r = S.relay;
+      S.relay = null;
+      r.close();
+    }
+    if (S.chan) {
+      const c = S.chan;
+      S.chan = null;
+      c.close();
+    }
+    if (S.out) {
+      const o = S.out;
+      S.out = null;
+      o.cancel();
+      S.sending = false;
+    }
+    if (S.inc) S.inc.detach();
+    S.chanRef = dc.isRelay ? dc.rid : (S.link && S.link.nid) || null;
     S.chunk = dc.isRelay ? X.RELAY_CHUNK : chunkSizeFor(pc);
     setPhase('securing');
     if (S.route) UI.route(S.route);
@@ -2752,43 +3034,78 @@
       dc,
       role: S.mode === 'send' ? 'sender' : 'receiver',
       secret: S.secret,
+      resume: S.resume,
       onReady: (info) => { if (S.chan === chan) onSecureReady(info, dc); },
       onControl: (msg) => { if (S.chan === chan) onControl(msg); },
       onData: (buf) => { if (S.chan === chan && S.inc) S.inc.onData(buf); },
-      onError: (err) => { if (S.chan === chan) fail(err); },
+      onError: (err) => {
+        if (S.chan !== chan) return;
+        if (err && (err.code === 'handshake-timeout' || err.code === 'closed') && connectionLost(err.message)) return;
+        fail(err);
+      },
     });
+    if (TEST.blackholeFirst && S.mode === 'recv') {
+      TEST.blackholeFirst = false;
+      chan.blackhole = true;
+    }
     S.chan = chan;
     chan.start();
   }
 
   function onSecureReady(info, dc) {
+    if (info.peerApp && info.peerApp !== '?') S.peerApp = info.peerApp;
+    S.recover.readyAt = Date.now();
+    const again = S.confirmed; // a reconnect of a session that was already verified
     S.keyed = info.keyed;
     S.sas = info.sas;
-    Log.info('secure', 'end-to-end encryption ready — ' + (info.keyed ? 'verified by the link secret' : 'manual code, security symbols ' + info.sas.join(' ')) + ' · ' + (S.chunk >> 10) + ' KiB frames · peer QSend ' + info.peerApp);
+    Log.info('secure', 'end-to-end encryption ready — ' + (info.resumed ? 'verified by the earlier connection'
+      : info.keyed ? 'verified by the link secret' : 'manual code, security symbols ' + info.sas.join(' '))
+      + ' · ' + (S.chunk >> 10) + ' KiB frames · peer QSend ' + info.peerApp);
     UI.enc(info.keyed ? 'Encrypted · verified' : 'Encrypted · compare symbols', true);
     if (S.mode === 'send') {
-      UI.verify('send-verify', info, true);
       S.out = new Outgoing(S.chan, dc, S.chunk);
       if (info.keyed) {
+        if (!again) UI.verify('send-verify', info, true);
         S.localOk = true;
         S.peerOk = true;
+        confirmSession(info.resume);
         startSending();
       } else {
+        // A new, unverified key exchange (also after a reconnect that couldn't reuse the old one).
+        S.confirmed = false;
+        S.localOk = false;
+        S.peerOk = false;
+        S.pendingResume = info.resume;
+        UI.verify('send-verify', info, true);
         setPhase('confirm');
         UI.status('Compare the four symbols with the receiving device, then tap “Symbols match”.');
       }
     } else {
-      UI.verify('recv-verify', info, false);
-      S.inc = new Incoming(S.chan, receiverView());
+      if (S.inc) S.inc.attach(S.chan);
+      else S.inc = new Incoming(S.chan, receiverView());
       if (info.keyed) {
+        if (!again) UI.verify('recv-verify', info, false);
         S.accepted = true;
-        setPhase('ready');
-        UI.status('Secure connection ready — waiting for the sender’s files…');
+        confirmSession(info.resume);
+        const midBatch = S.inc.batch && !S.inc.batch.finished;
+        setPhase(midBatch ? 'receiving' : S.received.length ? 'received' : 'ready');
+        UI.status(midBatch ? 'Reconnected — waiting for the sender to continue…'
+          : again ? 'Reconnected.' : 'Secure connection ready — waiting for the sender’s files…', again && !midBatch ? 'ok' : '');
       } else {
+        S.confirmed = false;
+        S.accepted = false;
+        S.pendingResume = info.resume;
+        UI.verify('recv-verify', info, false);
         setPhase('confirm');
         UI.status('Compare the four symbols with the sending device, then tap “Symbols match”.');
       }
     }
+  }
+
+  /** The other device is verified: keep a key that authenticates reconnects (the first one stays). */
+  function confirmSession(resume) {
+    S.confirmed = true;
+    if (resume && !S.resume) S.resume = resume;
   }
 
   function onControl(msg) {
@@ -2802,6 +3119,7 @@
         S.peerOk = true;
         if (S.phase === 'confirm' && S.localOk) {
           UI.confirmed('send-verify', S.sas);
+          confirmSession(S.pendingResume);
           startSending();
         }
         return;
@@ -2821,6 +3139,7 @@
 
   function onChannelClosed() {
     if (!S.mode || ['ended', 'error', 'idle'].indexOf(S.phase) !== -1) return;
+    if (connectionLost('the connection closed')) return;
     if (S.sending || ['receiving', 'securing'].indexOf(S.phase) !== -1) {
       fail(new QError('closed'));
       return;
@@ -2829,14 +3148,16 @@
   }
 
   function onPeerLeftServer() {
+    S.peerOnline = false;
     if (isP2POpen()) return;
     if (S.relay) { // the relay runs over that connection
       S.relay.lost('the other device lost its connection to the server');
       return;
     }
     if (S.mode === 'send' && S.phase === 'connecting') {
+      clearTimeout(S.recover.timer);
       if (S.link) S.link.pause();
-      setPhase('waiting');
+      if (!S.recover.count && !S.batch) setPhase('waiting');
       UI.conn('wait', 'Waiting for receiver');
       UI.status('The receiving device went offline — waiting for it to come back…');
     } else if (S.mode === 'recv' && S.phase === 'connecting') {
@@ -2845,12 +3166,14 @@
   }
 
   function onSessionExpired(m) {
+    S.sessionGone = true;
     if (isP2POpen() || ['idle', 'ended', 'error'].indexOf(S.phase) !== -1) {
       if (isP2POpen()) Log.info('session', 'server session closed — the direct connection is not affected');
       return;
     }
-    if (S.relay && ['linked', 'received'].indexOf(S.phase) !== -1) {
-      endSession(m && m.reason === 'closed' ? 'The other device closed the session.' : 'The session has ended.', '');
+    const closed = m && m.reason === 'closed';
+    if ((S.relay && ['linked', 'received'].indexOf(S.phase) !== -1) || (closed && S.recover.count && !S.batch && !(S.inc && S.inc.batch && !S.inc.batch.finished))) {
+      endSession(closed ? 'The other device closed the session.' : 'The session has ended.', '');
       return;
     }
     fail(new QError(m && m.reason === 'closed' ? 'peer-abort' : 'expired'));
@@ -2862,6 +3185,7 @@
   }
 
   function onServerLost() {
+    S.sessionGone = true; // the server can't be reached any more: no reconnecting through it
     if (S.relay) {
       S.relay.lost('lost the connection to the server');
       return;
@@ -2871,6 +3195,99 @@
       return;
     }
     fail(new QError('server', 'Lost the connection to the QSend server. Check your internet connection and start again.'));
+  }
+
+  // ── Automatic recovery ─────────────────────────────────────────
+
+  /**
+   * The connection to the other device broke — closed, stuck, or its key
+   * exchange timed out — while the session on the server is fine. Instead of
+   * failing, reconnect and carry on where the transfer stopped: what "Start
+   * over" would do, without anyone having to press it. The sender reconnects
+   * (through the server relay, which works on any network); the receiver tells
+   * the sender and waits. Returns false when that isn't possible.
+   */
+  function connectionLost(reason) {
+    if (!S.mode || !S.signal || S.signal.closed || S.signal.fatal || S.sessionGone) return false;
+    if (['connecting', 'securing', 'confirm', 'ready', 'linked', 'sending', 'receiving', 'received'].indexOf(S.phase) === -1) return false;
+    if (S.peerApp && !versionAtLeast(S.peerApp, '2.0.5')) return false; // older QSend can't reconnect
+    if (S.recover.readyAt && Date.now() - S.recover.readyAt > 30000) S.recover.count = 0; // it had been working
+    if (S.recover.count >= T.RECOVER_MAX) {
+      Log.warn('recover', 'giving up after ' + S.recover.count + ' reconnects in a row');
+      return false;
+    }
+    S.recover.count++;
+    S.recover.readyAt = 0;
+    if (canRelay() || S.mode === 'recv') S.preferRelay = true;
+    const lostRef = S.chanRef;
+    Log.warn('recover', 'connection lost (' + reason + ') — reconnecting automatically (' + S.recover.count + '/' + T.RECOVER_MAX + ')');
+    dropChannel();
+    setPhase('connecting');
+    UI.conn('wait', 'Reconnecting…');
+    UI.enc('Reconnecting…', false);
+    UI.status('The connection was interrupted — reconnecting automatically…');
+    clearTimeout(S.recover.timer);
+    if (S.mode === 'send') {
+      if (!S.peerOnline) {
+        UI.status('The receiving device went offline — waiting for it to come back…');
+        return true; // onPeerJoined reconnects
+      }
+      S.recover.timer = setTimeout(() => connectToPeer('reconnecting'), Math.min(3000, 300 * S.recover.count));
+    } else {
+      // The sender may not have noticed: tell it which connection broke.
+      if (lostRef) S.signal.send({ type: 'ice', nid: lostRef, lost: true, ref: lostRef, why: String(reason).slice(0, 80) });
+      S.recover.timer = setTimeout(() => {
+        if (S.mode === 'recv' && S.phase === 'connecting' && !S.chan) fail(new QError('closed'));
+      }, T.RECOVER_WAIT);
+    }
+    return true;
+  }
+
+  /** Close the current connection (WebRTC or relay) but keep the session and the transfer state. */
+  function dropChannel() {
+    clearTimeout(S.waitTimer);
+    if (S.out) {
+      const o = S.out;
+      S.out = null;
+      o.cancel();
+    }
+    S.sending = false;
+    if (S.inc) S.inc.detach();
+    if (S.chan) {
+      const c = S.chan;
+      S.chan = null;
+      c.close();
+    }
+    if (S.link) {
+      const l = S.link;
+      S.link = null;
+      l.close();
+    }
+    if (S.relay) {
+      const r = S.relay;
+      S.relay = null;
+      r.close();
+    }
+    S.chanRef = null;
+    S.route = null;
+  }
+
+  /** Sender: the receiver says the current connection broke on its side. */
+  function onPeerLostChannel(m) {
+    if (S.mode !== 'send' || !m.ref || m.ref !== S.chanRef) return; // about an older connection
+    connectionLost('the receiving device lost the connection (' + String(m.why || '?').slice(0, 80) + ')');
+  }
+
+  /** Notice connections that stopped moving without closing. */
+  function startWatchdog() {
+    clearInterval(S.watchdog);
+    S.watchdog = setInterval(() => {
+      if (S.mode === 'send' && S.out && S.out.stalled()) {
+        connectionLost('no progress for ' + Math.round(T.STALL / 1000) + ' s');
+      } else if (S.mode === 'recv' && S.phase === 'receiving' && S.inc && S.inc.chan && S.inc.idleFor() > T.STALL * 1.5) {
+        connectionLost('nothing arrived for ' + Math.round((T.STALL * 1.5) / 1000) + ' s');
+      }
+    }, 1000);
   }
 
   function fail(err) {
@@ -2901,6 +3318,9 @@
 
   function teardown() {
     clearTimeout(S.waitTimer);
+    clearTimeout(S.recover.timer);
+    clearInterval(S.watchdog);
+    S.watchdog = null;
     if (S.chan) { S.chan.close(); S.chan = null; }
     if (S.link) { S.link.close(); S.link = null; }
     if (S.relay) {
@@ -2912,6 +3332,7 @@
     S.out = null;
     S.inc = null;
     S.sending = false;
+    S.batch = null;
   }
 
   async function resetAll() {
@@ -2925,7 +3346,8 @@
     Object.assign(S, {
       mode: null, files: [], received: [], code: null, secret: null, shareUrl: null,
       keyed: false, sas: null, localOk: false, peerOk: false, accepted: false, pastedSecret: null, route: null,
-      relay: null, peerApp: null,
+      relay: null, peerApp: null, batch: null, confirmed: false, resume: null, pendingResume: null,
+      recover: { count: 0, timer: null, readyAt: 0 }, preferRelay: false, chanRef: null, peerOnline: true, sessionGone: false,
     });
     ['send-batches', 'recv-batches'].forEach((id) => { $(id).textContent = ''; $(id).hidden = true; });
     ['send-verify', 'recv-verify', 'share-all-btn'].forEach((id) => { $(id).hidden = true; });
@@ -2938,6 +3360,7 @@
     Wake.off();
     setPhase('idle');
     Log.info('app', 'reset');
+    maybeCheckForUpdate();
   }
 
   // ════════════════════════════════════════════════════════════════
@@ -2946,11 +3369,6 @@
 
   function environmentProblem() {
     if (!window.isSecureContext) return 'QSend must be opened over HTTPS (or on localhost). Browsers turn off encryption and peer-to-peer features on insecure pages.';
-    if (typeof RTCPeerConnection !== 'function' || !RTCPeerConnection.prototype.createDataChannel) {
-      return IOS
-        ? 'WebRTC is turned off in this browser. If Lockdown Mode is on, exclude this site: Settings → Privacy & Security → Lockdown Mode → Configure Web Browsing.'
-        : 'This browser does not support WebRTC data channels. Please use a current version of Chrome, Edge, Firefox, Brave or Safari.';
-    }
     if (!subtle) return 'This browser does not provide the Web Crypto API needed for encryption.';
     return null;
   }
@@ -2990,7 +3408,17 @@
     return true;
   }
 
+  // Nothing to lose: no session, no picked or received files.
+  const isIdle = () => !S.mode && !S.files.length && !S.received.length;
+  let lastUpdateCheck = 0;
+
+  /** A tab left open for days would keep running old code: check again when it is idle. */
+  function maybeCheckForUpdate() {
+    if (isIdle() && document.visibilityState === 'visible' && Date.now() - lastUpdateCheck > 5 * 60 * 1000) checkForUpdate();
+  }
+
   async function checkForUpdate() {
+    lastUpdateCheck = Date.now();
     try {
       const res = await fetch('version.json?t=' + Date.now(), { cache: 'no-store' });
       if (!res.ok) return;
@@ -3002,7 +3430,7 @@
         already = sessionStorage.getItem('qsend-reloaded') === data.version;
         if (!already) sessionStorage.setItem('qsend-reloaded', data.version);
       } catch (e) { already = true; }
-      if (!already && !S.mode) {
+      if (!already && isIdle()) {
         location.reload();
         return;
       }
@@ -3123,12 +3551,23 @@
       if (document.visibilityState !== 'visible') return;
       if (Wake.want) Wake.on();
       if (S.signal && !isP2POpen()) S.signal.nudge();
+      maybeCheckForUpdate();
     });
     window.addEventListener('beforeunload', (e) => {
       if (S.sending || S.phase === 'receiving') {
         e.preventDefault();
         e.returnValue = '';
       }
+    });
+    // Closing or leaving the page ends the session for the other device right away
+    // (instead of it waiting for a reconnect that will never come).
+    window.addEventListener('pagehide', () => {
+      if (!S.mode || !S.signal || ['ended', 'error'].indexOf(S.phase) !== -1) return;
+      if (S.chan && S.chan.state === 'ready') S.chan.sendControl({ t: 'bye' }).catch(() => {});
+      S.signal.close(true);
+    });
+    window.addEventListener('pageshow', (e) => {
+      if (e.persisted && S.mode) resetAll(); // back from the browser's page cache: that session is over
     });
     window.addEventListener('error', (e) => Log.error('js', (e && e.message) || 'script error'));
     window.addEventListener('unhandledrejection', (e) => {
@@ -3183,6 +3622,7 @@
       return;
     }
 
+    if (!HAS_RTC) Log.warn('boot', 'WebRTC is turned off in this browser — transfers will go through the QSend server (still end-to-end encrypted)');
     registerServiceWorker();
     checkForUpdate();
     takeSharedFiles();
@@ -3199,7 +3639,8 @@
   // Small hook for automated tests and remote debugging.
   window.__qsend = {
     version: VERSION,
-    state: () => ({ mode: S.mode, phase: S.phase, code: S.code, keyed: S.keyed, sas: S.sas, chunk: S.chunk, p2p: isP2POpen(), relay: !!S.relay, queued: S.files.length, received: S.received.length }),
+    state: () => ({ mode: S.mode, phase: S.phase, code: S.code, keyed: S.keyed, sas: S.sas, chunk: S.chunk, p2p: isP2POpen(), relay: !!S.relay, queued: S.files.length, received: S.received.length, reconnects: S.recover.count, confirmed: S.confirmed,
+      bytes: S.mode === 'recv' ? (S.inc && S.inc.batch ? S.inc.batch.received : 0) : (S.out ? S.out.sent : 0) }),
     log: () => Log.lines.slice(),
     debug: {
       shareUrl: () => S.shareUrl,
@@ -3208,6 +3649,14 @@
         if (!S.signal) return;
         if (S.signal.ws) S.signal.ws.close(4999, 'test');
         else if (S.signal.pollCtrl) S.signal.pollCtrl.abort(); // HTTPS mode: interrupt the poll
+      },
+      // Break the direct (WebRTC) connection: both devices see it close.
+      killDirect() {
+        if (S.link && S.link.dc) S.link.dc.close();
+      },
+      // From now on, ignore everything that arrives over the current connection (a silent dead link).
+      blackhole() {
+        if (S.chan) S.chan.blackhole = true;
       },
     },
   };
