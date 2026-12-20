@@ -15,7 +15,7 @@ let failed = 0;
 const fail = (msg) => { failed++; console.error('✗ ' + msg); };
 const ok = (msg) => console.log('✓ ' + msg);
 
-for (const f of ['app.js', 'sw.js', 'server/cloudflare_worker.js', 'server/index.js', 'tests/e2e.js', 'tests/check.js']) {
+for (const f of ['app.js', 'compat.js', 'sw.js', 'server/cloudflare_worker.js', 'server/classic.mjs', 'server/index.js', 'tests/e2e.js', 'tests/check.js']) {
   try {
     const flags = f.endsWith('cloudflare_worker.js') ? ['--input-type=module', '--check'] : ['--check', path.join(root, f)];
     if (f.endsWith('cloudflare_worker.js')) execFileSync(process.execPath, flags, { input: read(f), stdio: ['pipe', 'pipe', 'pipe'] });
@@ -35,6 +35,8 @@ const checks = [
   ['app.js', /const VERSION = '([^']+)'/],
   ['sw.js', /const VERSION = '([^']+)'/],
   ['index.html', /app\.js\?v=([\w.-]+)/],
+  ['index.html', /compat\.js\?v=([\w.-]+)/],
+  ['sw.js', /'compat\.js\?v=([\w.-]+)'/],
   ['index.html', /styles\.css\?v=([\w.-]+)/],
   ['index.html', /id="app-version">([\w.-]+)</],
   ['sw.js', /'app\.js\?v=([\w.-]+)'/],
@@ -46,6 +48,15 @@ for (const [file, re] of checks) {
   else if (m[1] !== version) fail(`${file}: ${m[1]} ≠ version.json ${version}`);
 }
 if (!failed) ok('version ' + version + ' is consistent everywhere');
+
+// compat.js must run in browsers that can't run app.js (PSP, old phones): old-style JavaScript only.
+{
+  const code = read('compat.js').replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+  const modern = [/=>/, /\bconst\b/, /\blet\b/, /`/, /\bclass\b/, /\.\.\./, /\basync\b/, /\bawait\b/, /\?\./, /\?\?/];
+  const found = modern.filter((re) => re.test(code));
+  if (found.length) fail('compat.js uses modern syntax old browsers can\'t parse: ' + found.join(' '));
+  else ok('compat.js is plain old JavaScript');
+}
 
 const html = read('index.html');
 const signal = /PROD_SIGNAL_URL = '(wss:\/\/[^']+)'/.exec(read('app.js'));

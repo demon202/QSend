@@ -8,6 +8,9 @@
  *
  *   cd server && npm install && npm start      →  http://localhost:8080
  *
+ * QSend Classic (classic.mjs, shared with the worker) is served at /c for old
+ * devices; its files are kept in memory until the session ends.
+ *
  * For production use the Cloudflare Worker, or run this behind HTTPS
  * (browsers only allow WebCrypto/WebRTC on secure origins) and point
  * PROD_SIGNAL_URL in app.js at it.
@@ -31,7 +34,10 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { Readable } = require('stream');
 const { WebSocketServer } = require('ws');
+
+let classic = null; // classic.mjs (an ES module), loaded before the server starts
 
 const PORT = Number(process.env.PORT || 8080);
 const ROOT = path.resolve(__dirname, '..');
@@ -46,6 +52,7 @@ const HTTP_PRESENCE_MS = 45 * 1000;
 const MAILBOX_LIMIT = 200;
 const SIGNALING_TYPES = ['offer', 'answer', 'ice'];
 const RELAY_NOTICES = ['relay-open', 'relay-broken'];
+const CLASSIC_NOTICES = ['classic-join', 'classic-allowed', 'classic-got', 'classic-error', 'classic-ready', 'classic-denied'];
 const RELAY_MAX_UPLOAD = 4 * 1024 * 1024;   // largest relay upload or WebSocket message
 const RELAY_MAX_POLL = 4 * 1024 * 1024;     // most relay bytes one poll returns
 const RELAY_MAX_QUEUED = 32 * 1024 * 1024;  // relay bytes waiting for one side (memory is 128 MB)
@@ -113,6 +120,14 @@ const server = http.createServer((req, res) => {
     res.writeHead(204, { ...cors, 'Access-Control-Allow-Methods': 'GET, POST', 'Access-Control-Allow-Headers': 'Content-Type', 'Access-Control-Max-Age': '86400' });
     return res.end();
   }
+  if (url.pathname === '/c' || url.pathname.startsWith('/c/')) {
+    handleClassic(req, res, url).catch((e) => {
+      if (process.env.LOG_HTTP) console.log('[classic] failed:', e && e.stack);
+      if (!res.headersSent) sendWeb(res, classic.classicProblem(MSG.retry, 503, classicView(req)), req.method).catch(() => {});
+      else res.destroy();
+    });
+    return undefined;
+  }
   if (url.pathname === '/health') return sendJson(res, 200, { ok: true, proto: PROTO, relay: ICE.relay, serverRelay: true, rooms: rooms.size, transports: NO_WEBSOCKET ? ['http'] : ['websocket', 'http'] }, cors);
   if (url.pathname === '/ice') return sendJson(res, 200, ICE, cors);
   if (url.pathname.startsWith('/h/')) {
@@ -122,6 +137,18 @@ const server = http.createServer((req, res) => {
       return readRaw(req, RELAY_MAX_UPLOAD + 65536, (err, buf) => {
         if (err) return sendJson(res, 413, { error: 'Request too large.', code: 'bad-request' }, cors);
         return relayUpload(url.searchParams.get('code') || '', buf, res, cors);
+      });
+    }
+    if (url.pathname === '/h/cput') {
+      return readRaw(req, classic.CLASSIC.PIECE + 65536, (err, buf) => {
+        if (err) return sendJson(res, 413, { error: 'Request too large.', code: 'bad-request' }, cors);
+        const code = url.searchParams.get('code') || '';
+        if (!/^\d{6}$/.test(code)) return sendJson(res, 400, { error: 'That code is not valid.', code: 'bad-code' }, cors);
+        const request = new Request('http://localhost/h/cput', { method: 'POST', body: buf });
+        classic.classicPiece(request, classicCtx(code))
+          .then((response) => sendWeb(res, response, 'POST', cors))
+          .catch(() => sendJson(res, 503, { error: MSG.retry, code: 'retry' }, cors));
+        return undefined;
       });
     }
     return readBody(req, (err, text) => {
@@ -199,9 +226,14 @@ function serveStatic(pathname, req, res) {
 }
 
 // ── Room helpers (shared by both transports) ──────────────────────
-function newRoom() {
+function freeCode() {
   let code;
   do { code = String(crypto.randomInt(100000, 1000000)); } while (rooms.has(code));
+  return code;
+}
+
+function newRoom(wanted) {
+  const code = wanted && !rooms.has(wanted) ? wanted : freeCode();
   const now = Date.now();
   const room = {
     code,
@@ -313,8 +345,13 @@ async function handleHttp(op, body, req, res, cors) {
   if (op === 'join') {
     const resuming = !!room.receiverToken;
     if (resuming && !authorized(room, 'receiver', body.token) && !sameJoiner(room, body.jid)) return reply(409, { error: MSG.busy, code: 'busy' });
+    if (classic.classicBlocksJoin(room)) return reply(409, { error: MSG.busy, code: 'busy' });
     if (!resuming) pair(room, body.jid);
     room.seen.receiver = now;
+    if (classic.isClassicSenderRoom(room)) {
+      const info = await classic.classicAppJoin(room, classicCtx(code), req.headers['user-agent']);
+      return reply(200, { token: room.receiverToken, proto: PROTO, peer: false, serverRelay: false, classic: info, ice: { iceServers: [] } });
+    }
     if (!resuming && faults.joinReply > 0) {
       faults.joinReply--;
       if (process.env.LOG_HTTP) console.log('[http] join → paired, answer dropped (LOSE_JOIN_REPLY)');
@@ -341,11 +378,16 @@ async function handleHttp(op, body, req, res, cors) {
     const msgs = Array.isArray(body.msgs) ? body.msgs.slice(0, 50) : [];
     for (const msg of msgs) {
       if (msg && msg.type === 'done') {
+        if (role === 'receiver' && classic.isClassicSenderRoom(room)) return reply(200, { ok: true });
         destroy(room, 'closed');
         return reply(200, { ok: true });
       }
       if (msg && msg.type === 'relay-open') {
         if (role === 'sender') openRelay(room, msg.rid);
+        continue;
+      }
+      if (msg && (msg.type === 'classic-allow' || msg.type === 'classic-deny')) {
+        await classic.classicMessage(role, msg, classicCtx(code), room);
         continue;
       }
       forwardSignal(room, role, msg);
@@ -354,7 +396,7 @@ async function handleHttp(op, body, req, res, cors) {
   }
 
   if (op === 'leave') {
-    destroy(room, 'closed');
+    if (role !== 'receiver' || !classic.isClassicSenderRoom(room)) destroy(room, 'closed');
     return reply(200, { ok: true });
   }
 
@@ -471,7 +513,7 @@ wss.on('connection', (ws, req) => {
     // Hand over what arrived while it was away (signaling only; presence news is stale by now).
     const box = room.mail[r];
     for (const item of box.items) {
-      if (item.msg && (SIGNALING_TYPES.indexOf(item.msg.type) !== -1 || RELAY_NOTICES.indexOf(item.msg.type) !== -1)) send(ws, item.msg);
+      if (item.msg && (SIGNALING_TYPES.indexOf(item.msg.type) !== -1 || RELAY_NOTICES.indexOf(item.msg.type) !== -1 || CLASSIC_NOTICES.indexOf(item.msg.type) !== -1)) send(ws, item.msg);
     }
     box.items = [];
     if (room.relay && room.relay.q[r].length) { // relay data it missed while reconnecting
@@ -487,6 +529,8 @@ wss.on('connection', (ws, req) => {
 
   if (r !== 'receiver') return reject(ws, 'Bad request.', 'bad-request');
   if (room.receiverToken && !sameJoiner(room, jid)) return reject(ws, MSG.busy, 'busy');
+  if (classic.classicBlocksJoin(room)) return reject(ws, MSG.busy, 'busy');
+  ws.ua = String(req.headers['user-agent'] || '').slice(0, 300);
   return attach(ws, room, 'receiver', null);
 });
 
@@ -528,7 +572,7 @@ function onMessage(ws, data, isBinary) {
       if (ws.role !== 'receiver') return send(ws, { type: 'error', message: 'Bad request.' });
       if (String(msg.code) !== room.code) return send(ws, { type: 'error', message: 'Wrong code.', code: 'bad-code' });
       const rejoin = !!room.receiverToken && ws.token !== room.receiverToken && sameJoiner(room, msg.jid);
-      if (room.receiverToken && ws.token !== room.receiverToken && !rejoin) {
+      if ((room.receiverToken && ws.token !== room.receiverToken && !rejoin) || classic.classicBlocksJoin(room)) {
         send(ws, { type: 'error', message: MSG.busy, code: 'busy' });
         try { ws.close(4003, 'busy'); } catch (e) { /* ignore */ }
         return undefined;
@@ -553,6 +597,13 @@ function onMessage(ws, data, isBinary) {
         setTimeout(() => ws.terminate(), 20); // paired, but the answer never arrives
         return undefined;
       }
+      if (classic.isClassicSenderRoom(room)) {
+        // The files come from an old device (QSend Classic): it has to allow this one.
+        classic.classicAppJoin(room, classicCtx(room.code), ws.ua).then((info) => {
+          send(ws, { type: 'joined', token: room.receiverToken, proto: PROTO, peer: false, serverRelay: false, classic: info, ice: { iceServers: [] } });
+        }).catch(() => {});
+        return undefined;
+      }
       send(ws, { type: 'joined', token: room.receiverToken, proto: PROTO, peer: online(room, 'sender') > 0, serverRelay: true, ice: ICE });
       deliver(room, 'sender', rejoin
         ? { type: 'peer-joined', resumed: true }
@@ -568,11 +619,18 @@ function onMessage(ws, data, isBinary) {
       return undefined;
 
     case 'done':
+      // A receiver leaving an old device's Classic session doesn't end it for the others.
+      if (ws.role === 'receiver' && classic.isClassicSenderRoom(room)) return undefined;
       destroy(room, 'closed');
       return undefined;
 
     case 'relay-open':
       if (ws.role === 'sender') openRelay(room, msg.rid);
+      return undefined;
+
+    case 'classic-allow':
+    case 'classic-deny':
+      classic.classicMessage(ws.role, msg, classicCtx(room.code), room).catch(() => {});
       return undefined;
 
     default:
@@ -588,6 +646,7 @@ function onClose(ws) {
   if (ws.role === 'receiver' && (!room.receiverToken || ws.token !== room.receiverToken)) return;
   const sameDevice = [...room.sockets].some((s) => s.role === ws.role && s.token === ws.token);
   if (sameDevice) return;
+  if (classic.isClassicSenderRoom(room)) return; // an old device's files stay until the Classic session ends
   deliver(room, other(ws.role), { type: 'peer-disconnected' });
   if (room.sockets.size === 0 && online(room, 'sender') + online(room, 'receiver') === 0) {
     room.idleSince = Date.now();
@@ -622,6 +681,126 @@ function destroy(room, reason) {
   }
   wakeRelay(room);
   room.relay = null;
+}
+
+// ── QSend Classic (classic.mjs) ───────────────────────────────────
+
+function classicView(req) {
+  const secure = req.headers['x-forwarded-proto'] === 'https' || !!req.socket.encrypted;
+  return { base: (secure ? 'https://' : 'http://') + (req.headers.host || 'localhost:' + PORT), insecure: !secure };
+}
+
+/** What classic.mjs needs from a room (files are kept in memory, in room.chunks). */
+function classicCtx(code) {
+  return {
+    now: () => Date.now(),
+    getRoom: async () => rooms.get(code) || null,
+    putRoom: async () => {},
+    newRoom: (wanted) => newRoom(wanted),
+    alive: (room) => !!room && rooms.get(room.code) === room,
+    armAlarm: async (room) => schedule(room),
+    destroy: async (reason) => {
+      const room = rooms.get(code);
+      if (room) destroy(room, reason);
+    },
+    deliver: async (role, msg, room) => deliver(room, role, msg),
+    authorized: (room, role, token) => authorized(room, role, token),
+    store: {
+      get: async (key) => {
+        const room = rooms.get(code);
+        return room && room.chunks ? room.chunks.get(key) : undefined;
+      },
+      put: async (key, value) => {
+        const room = rooms.get(code);
+        if (!room) return;
+        if (!room.chunks) room.chunks = new Map();
+        room.chunks.set(key, value);
+      },
+    },
+  };
+}
+
+function webRequest(req, url, view, withBody) {
+  const headers = new Headers();
+  for (const [k, v] of Object.entries(req.headers)) {
+    if (typeof v === 'string') headers.set(k, v);
+    else if (Array.isArray(v)) headers.set(k, v.join(', '));
+  }
+  headers.set('X-QSend-Base', view.base);
+  headers.set('X-QSend-Home', view.base.replace(/^https?:\/\//, '') + '/c');
+  headers.set('X-QSend-Secure', view.insecure ? '0' : '1');
+  const init = { method: withBody ? 'POST' : req.method, headers };
+  if (withBody) {
+    init.body = Readable.toWeb(req);
+    init.duplex = 'half';
+  }
+  return new Request('http://localhost' + url.pathname + url.search, init);
+}
+
+/** Writes a fetch-style Response to a Node response, streaming its body. */
+async function sendWeb(res, response, method, extraHeaders) {
+  const headers = Object.assign({}, extraHeaders || {});
+  response.headers.forEach((v, k) => { headers[k] = v; });
+  if (res.headersSent) return;
+  res.writeHead(response.status, headers);
+  if (!response.body || method === 'HEAD') {
+    if (response.body) response.body.cancel().catch(() => {});
+    res.end();
+    return;
+  }
+  const reader = response.body.getReader();
+  let gone = false;
+  res.on('close', () => {
+    gone = true;
+    reader.cancel().catch(() => {});
+  });
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done || gone) break;
+      if (!res.write(Buffer.from(value.buffer, value.byteOffset, value.byteLength))) {
+        await new Promise((resolve) => {
+          const go = () => { res.off('drain', go); res.off('close', go); resolve(); };
+          res.on('drain', go);
+          res.on('close', go);
+        });
+      }
+    }
+    res.end();
+  } catch (e) {
+    res.destroy();
+  }
+}
+
+async function handleClassic(req, res, url) {
+  const view = classicView(req);
+  const route = classic.classicPath(url.pathname);
+  if (!route) return sendWeb(res, classic.classicProblem('Page not found.', 404, view), req.method);
+  if (route.page === 'home') return sendWeb(res, classic.classicHome(view), req.method);
+  const post = req.method === 'POST';
+  if (route.page === 'join') {
+    const code = classic.typedCode(url.searchParams.get('code'));
+    if (!code) return sendWeb(res, classic.classicProblem('Please type the 6-digit code shown on the other device.', 400, view), req.method);
+    if (rooms.has(code)) liveRoom(code); // drops it if it has expired
+    return sendWeb(res, await classic.classicInRoom(webRequest(req, url, view, false), '/c/r', new URLSearchParams({ code }), classicCtx(code)), req.method);
+  }
+  if (route.page === 'send') {
+    if (!post) {
+      res.writeHead(302, { Location: view.base + '/c' });
+      return res.end();
+    }
+    const code = freeCode();
+    const reserved = await classic.classicInRoom(webRequest(req, url, view, false), '/reserve', new URLSearchParams({ code }), classicCtx(code));
+    const { ticket } = await reserved.json();
+    const limit = Number(process.env.CLASSIC_MAX_POST || 100 * 1000 * 1000);
+    if (Number(req.headers['content-length'] || 0) > limit) {
+      classicCtx(code).destroy('failed');
+      return sendWeb(res, classic.classicProblem('That is more than ' + classic.CLASSIC.POST_LIMIT_TEXT + ' in one go. Send fewer or smaller files at a time.', 413, view), req.method);
+    }
+    return sendWeb(res, await classic.classicInRoom(webRequest(req, url, view, true), '/upload', new URLSearchParams({ code, ticket }), classicCtx(code)), req.method);
+  }
+  if (rooms.has(route.code)) liveRoom(route.code);
+  return sendWeb(res, await classic.classicInRoom(webRequest(req, url, view, post), url.pathname, url.searchParams, classicCtx(route.code)), req.method);
 }
 
 // ── Server relay (see cloudflare_worker.js for the protocol) ──────
@@ -830,8 +1009,15 @@ const heartbeat = setInterval(() => {
   }
 }, 30000);
 
-server.listen(PORT, () => {
-  console.log(`QSend running at http://localhost:${PORT}  (signaling protocol v${PROTO}${NO_WEBSOCKET ? ', WebSockets disabled' : ''})`);
+import('./classic.mjs').then((mod) => {
+  classic = mod;
+  classic.useRandom((n) => new Uint8Array(crypto.randomBytes(n)));
+  server.listen(PORT, () => {
+    console.log(`QSend running at http://localhost:${PORT}  (signaling protocol v${PROTO}${NO_WEBSOCKET ? ', WebSockets disabled' : ''})`);
+  });
+}).catch((e) => {
+  console.error('could not load classic.mjs:', e);
+  process.exit(1);
 });
 
 function shutdown() {

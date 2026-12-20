@@ -371,3 +371,14 @@ footer a:hover { color: var(--cyan); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+/* QSend Classic (old devices) */
+.share .classic-only { display: none; }
+.share.classic .classic-only { display: block; }
+.share.classic .normal-only, .share.classic .scan-hint, .share.classic .qr,
+.share.classic #copy-link-btn, .share.classic #share-link-btn { display: none; }
+.classic-hint strong { word-break: break-all; }
+.secbar .sec-classic { display: none; }
+body[data-phase="classic"] .secbar .sec-e2e { display: none; }
+body[data-phase="classic"] .secbar .sec-classic { display: inline; color: #ffd98a; }
+a.btn { text-decoration: none; display: inline-flex; align-items: center; }

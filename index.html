@@ -17,9 +17,9 @@
   <link rel="icon" href="assets/icons/icon.svg" type="image/svg+xml">
   <link rel="icon" href="assets/icons/icon-192.png" type="image/png" sizes="192x192">
   <link rel="apple-touch-icon" href="assets/icons/apple-touch-icon.png">
-  <link rel="stylesheet" href="assets/styles.css?v=2.0.5">
+  <link rel="stylesheet" href="assets/styles.css?v=2.1.0">
   <script src="assets/qrcode.js?v=1.4.4" defer></script>
-  <script src="app.js?v=2.0.5" defer></script>
+  <script src="app.js?v=2.1.0" defer></script>
 </head>
 <body data-mode="" data-phase="idle">
 <div class="wrap">
@@ -42,7 +42,7 @@
     <p>End-to-end encrypted and peer-to-peer: files go directly between the two browsers and are never uploaded anywhere. No accounts, no size limit.</p>
   </section>
 
-  <noscript><div class="banner error"><p>QSend needs JavaScript to run.</p></div></noscript>
+  <noscript><div class="banner error"><p>QSend needs JavaScript to run. On an old device or without JavaScript, use QSend Classic: <a href="http://qsend-signal.qsend-test.workers.dev/">qsend-signal.qsend-test.workers.dev</a></p></div></noscript>
 
   <div id="banner" class="banner info" role="alert" hidden>
     <p id="banner-text"></p>
@@ -56,10 +56,11 @@
       <h2 class="panel-title" id="send-title">Send</h2>
 
       <div id="send-share" class="share" hidden>
-        <p class="hint">Scan this with the other device’s camera, or open the link there:</p>
+        <p class="hint scan-hint">Scan this with the other device’s camera, or open the link there:</p>
         <div id="qr" class="qr"></div>
         <div>
-          <div class="code-label">or enter this code at <strong id="site-host-share"></strong></div>
+          <div class="code-label normal-only">or enter this code at <strong id="site-host-share"></strong></div>
+          <div class="code-label classic-only">Code for old devices</div>
           <div id="share-code" class="code" aria-live="polite"></div>
         </div>
         <div class="row">
@@ -67,7 +68,8 @@
           <button type="button" id="share-link-btn" class="btn ghost small" hidden>Share link…</button>
           <button type="button" id="copy-code-btn" class="btn ghost small">Copy code</button>
         </div>
-        <p class="hint">Keep this page open. The link expires in 15 minutes.</p>
+        <p class="hint normal-only">Keep this page open. The link expires in 15 minutes.</p>
+        <p class="hint classic-hint">Old device (PSP, PS Vita, old phone)? Open <strong id="classic-home">qsend-signal.qsend-test.workers.dev</strong> on it and enter the code.</p>
       </div>
 
       <div id="send-verify" class="verify" hidden></div>
@@ -111,9 +113,10 @@
   <p id="status" class="status" role="status" aria-live="polite" hidden></p>
 
   <div class="secbar" aria-label="Security">
-    <span>🔒 <span id="enc-state">Not connected</span></span>
-    <span>WebRTC · ECDH P-256 · AES-256-GCM</span>
-    <span>Files never touch a server</span>
+    <span><span class="sec-e2e">🔒</span><span class="sec-classic">⚠️</span> <span id="enc-state">Not connected</span></span>
+    <span class="sec-e2e">WebRTC · ECDH P-256 · AES-256-GCM</span>
+    <span class="sec-e2e">Files never touch a server</span>
+    <span class="sec-classic">QSend Classic: the files go through the QSend server</span>
     <span class="spacer"></span>
     <button type="button" id="reset-btn" class="btn ghost small" hidden>Start over</button>
   </div>
@@ -125,11 +128,13 @@
   </details>
 
   <footer>
-    <span>QSend <span id="app-version">2.0.5</span></span>
+    <span>QSend <span id="app-version">2.1.0</span></span>
     <span id="site-host"></span>
     <span>No cookies · no tracking · no analytics</span>
+    <a id="classic-link" href="https://qsend-signal.qsend-test.workers.dev/c">QSend Classic for old devices</a>
     <a href="https://github.com/demon202/QSend#readme" target="_blank" rel="noopener noreferrer">How it works &amp; source</a>
   </footer>
 </div>
+<script src="compat.js?v=2.1.0"></script>
 </body>
 </html>

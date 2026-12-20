@@ -13,6 +13,8 @@
  *            relay, srelay, srelayhttp, srelaymixed, srelayrecv,
  *            healdirect, healsend, healrecv, healmixed, healstall, healfirst, healmanual,
  *            nortc, nortcrecv, noaddr,
+ *            classicrecv, classicsend, classicold, classicauto, classichkdf, classicpsp, classicnoapp,
+ *            classicdeny, classicresume,
  *            legacy, iphone, sw, stale
  *   TRANSPORT=http npm test                    # run everything over the HTTPS fallback
  *   ("relay" needs coturn's turnserver on the PATH, e.g. apt-get install coturn)
@@ -134,6 +136,70 @@ async function expectDirect(peers) {
 
 // What iPhone Lockdown Mode, Firefox's media.peerconnection.enabled=false or a privacy extension do.
 const NO_WEBRTC = `(() => { for (const k of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'RTCDataChannel']) { try { delete window[k]; } catch (e) {} try { Object.defineProperty(window, k, { value: undefined, configurable: true }); } catch (e) {} } })();`;
+
+// ── QSend Classic (old devices) ─────────────────────────────────
+// Classic pages live on the signaling server: the Node server, or `wrangler dev` with SIGNAL.
+const CLASSIC = SIGNAL ? SIGNAL.replace(/^ws/, 'http').replace(/\/$/, '') : BASE.replace(/\/$/, '');
+const PSP_UA = 'Mozilla/4.0 (PSP (PlayStation Portable); 2.00)';
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** An old device: no JavaScript at all, like the stock PSP browser. */
+async function oldDevice(name, ua) {
+  const browser = browsers[SENDER];
+  const ctx = await browser.newContext({ javaScriptEnabled: false, userAgent: ua || PSP_UA, acceptDownloads: true });
+  const page = await ctx.newPage();
+  const p = { ctx, page, name: name + ' (no JavaScript)', errors: [], downloads: [] };
+  page.on('download', (d) => p.downloads.push(d));
+  activePeers.push(p);
+  return p;
+}
+
+/** Waits until fn() is truthy (pages without JavaScript reload themselves every few seconds). */
+async function until(fn, what, ms) {
+  const end = Date.now() + (ms || 60000);
+  for (;;) {
+    try {
+      const v = await fn();
+      if (v) return v;
+    } catch (e) { /* the page is reloading */ }
+    if (Date.now() > end) throw new Error('timed out waiting for ' + what);
+    await sleep(300);
+  }
+}
+
+const pageText = (p) => p.page.evaluate(() => document.body ? document.body.innerText : '').catch(() => '');
+
+/** Clicks every download link on an old device's page. */
+async function downloadAll(p, selector, count) {
+  const links = await until(async () => {
+    const hrefs = await p.page.$$eval(selector, (as) => as.map((a) => a.getAttribute('href')));
+    return hrefs.length >= count ? hrefs : null;
+  }, count + ' download links', TIMEOUT);
+  for (let k = 0; k < links.length; k++) {
+    await p.page.click(selector + ' >> nth=' + k);
+    await until(() => p.downloads.length >= k + 1, 'download ' + (k + 1), 30000);
+  }
+  return links;
+}
+
+/** The old device that sent files presses "Allow" (its page stops reloading while a request waits). */
+async function oldAllows(p, label) {
+  await until(async () => {
+    if (await p.page.$('input[type=submit][value=Allow]')) return true;
+    await p.page.reload();
+    return false;
+  }, 'an Allow button on the ' + label, 60000);
+  await Promise.all([p.page.waitForNavigation(), p.page.click('input[type=submit][value=Allow] >> nth=0')]);
+}
+
+/** The modern sender answers the "an old device wants these files" banner. */
+async function modernAnswers(s, allow) {
+  await s.page.waitForSelector('#banner[data-classic] button', { timeout: 60000 });
+  const text = await s.page.textContent('#banner-text');
+  if (!/not end-to-end encrypted/.test(text)) throw new Error('the sender was not warned: ' + text);
+  await s.page.click('#banner[data-classic] button' + (allow ? '.primary' : ':not(.primary)'));
+  return text;
+}
 
 const waitBytes = (p, n) => p.page.waitForFunction((x) => window.__qsend.state().bytes >= x, n, { timeout: TIMEOUT });
 
@@ -700,6 +766,210 @@ const scenarios = {
       for (const key of launched) { await browsers[key].close().catch(() => {}); delete browsers[key]; }
       server.kill();
     }
+  },
+
+  // ── QSend Classic: old devices without JavaScript ──
+
+  // A modern sender, a PSP-like receiver: the sender allows it, uploads, the PSP downloads.
+  async classicrecv() {
+    const files = [makeFile('psp photo.jpg', 3 * 1024 * 1024 + 17), makeFile('résumé 📄.txt', 1234), makeFile('empty.bin', 0)];
+    const s = await peer('sender', 'sender');
+    await startSender(s, files);
+    const code = (await state(s)).code;
+    const hint = await s.page.textContent('.classic-hint');
+    if (hint.indexOf('/c') === -1) throw new Error('no Classic address in the share box: ' + hint);
+    const o = await oldDevice('PSP');
+    await o.page.goto(CLASSIC + '/c');
+    await o.page.fill('input[name=code]', code.slice(0, 3) + ' ' + code.slice(3));
+    await Promise.all([o.page.waitForNavigation(), o.page.click('input[type=submit][value=Receive]')]);
+    if (!/Waiting for the sending device/.test(await pageText(o))) throw new Error('the PSP is not waiting: ' + (await pageText(o)).slice(0, 300));
+    const asked = await modernAnswers(s, true);
+    if (!/PSP/.test(asked)) throw new Error('the sender was not told which device asks: ' + asked);
+    await waitPhase(s, ['classic']);
+    const links = await downloadAll(o, 'a[href*="/c/d/"]', files.length);
+    await checkDownloads(o, files, 'classicrecv');
+    // Resuming a download: a Range request gets exactly those bytes.
+    const part = await o.ctx.request.get(new URL(links[0], CLASSIC).toString(), { headers: { Range: 'bytes=1048570-1048600' } });
+    const want = fs.readFileSync(files[0].path).subarray(1048570, 1048601);
+    if (part.status() !== 206 || !Buffer.from(await part.body()).equals(want)) throw new Error('Range request: ' + part.status());
+    await s.page.waitForFunction(() => document.querySelectorAll('#send-batches .file-row[data-state="done"]').length >= 3, null, { timeout: 30000 });
+    if (!/downloaded everything/.test(await s.page.textContent('#status'))) throw new Error('the sender does not know the PSP is done');
+    assertClean([s]);
+  },
+
+  // A PSP sends files (a form without JavaScript); a modern receiver enters the code and saves them.
+  async classicsend() {
+    const files = [makeFile('PSP0001.JPG', 2 * 1024 * 1024 + 5), makeFile('save data ✓.bin', 700 * 1024 + 3)];
+    const o = await oldDevice('PSP');
+    await o.page.goto(CLASSIC + '/c');
+    const inputs = await o.page.$$('input[type=file]');
+    await inputs[0].setInputFiles(payload([files[0]]));
+    await inputs[2].setInputFiles(payload([files[1]])); // an empty field in between is skipped
+    await Promise.all([o.page.waitForNavigation(), o.page.click('input[type=submit][value=Send]')]);
+    const code = ((await o.page.textContent('.code')) || '').replace(/\D/g, '');
+    if (!/^\d{6}$/.test(code)) throw new Error('no code on the PSP: ' + (await pageText(o)).slice(0, 300));
+    const r = await peer('receiver', 'receiver');
+    await r.page.goto(pageUrl);
+    await r.page.fill('#code-input', code);
+    await r.page.click('#join-btn');
+    await waitPhase(r, ['classic']);
+    if (!/not end-to-end encrypted/.test(await r.page.textContent('#banner-text'))) throw new Error('the receiver was not warned');
+    await oldAllows(o, 'PSP');
+    await downloadAll(r, 'a.classic-save', files.length);
+    await checkDownloads(r, files, 'classicsend');
+    assertClean([r]);
+  },
+
+  // Both devices are old: a PSP sends, an old Android phone receives.
+  async classicold() {
+    const files = [makeFile('memory stick.zip', 1536 * 1024 + 1)];
+    const a = await oldDevice('PSP');
+    await a.page.goto(CLASSIC + '/c');
+    await (await a.page.$$('input[type=file]'))[0].setInputFiles(payload(files));
+    await Promise.all([a.page.waitForNavigation(), a.page.click('input[type=submit][value=Send]')]);
+    const code = ((await a.page.textContent('.code')) || '').replace(/\D/g, '');
+    const b = await oldDevice('old phone', 'Mozilla/5.0 (Linux; U; Android 4.4.2; en-us; GT-I9505) AppleWebKit/534.30 (KHTML, like Gecko) Version/4.0 Mobile Safari/534.30');
+    await b.page.goto(CLASSIC + '/c/r?code=' + code);
+    await oldAllows(a, 'PSP');
+    await downloadAll(b, 'a[href*="/c/d/"]', 1);
+    await checkDownloads(b, files, 'classicold');
+    await until(async () => {
+      await a.page.reload();
+      return /downloaded 1\/1/.test(await pageText(a));
+    }, 'the PSP to see the download', 30000);
+  },
+
+  // A browser without Web Crypto opens the share link: it switches to Classic by itself.
+  async classicauto() {
+    const files = [makeFile('to an old iphone.zip', 1024 * 1024 + 9), makeFile('holiday.jpg', 200 * 1024 + 1)];
+    const s = await peer('sender', 'sender');
+    const link = await startSender(s, files);
+    const r = await peer('receiver', 'old iPhone', { userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 10_3_4 like Mac OS X) AppleWebKit/603.3.8 (KHTML, like Gecko) Version/10.0 Mobile/14G61 Safari/602.1' });
+    await r.ctx.addInitScript('Object.defineProperty(window.crypto, "subtle", { get: function () { return undefined; } });');
+    await r.page.goto(link);
+    await r.page.waitForURL(/\/c\/t\/\d{6}\//, { timeout: 30000 });
+    const asked = await modernAnswers(s, true);
+    if (!/iPhone \(iOS 10\.3\)/.test(asked)) throw new Error('device not named: ' + asked);
+    const hrefs = await until(async () => {
+      const h = await r.page.$$eval('a[href*="/c/d/"]', (as) => as.map((a) => a.href));
+      return h.length >= 2 ? h : null;
+    }, 'two download links', TIMEOUT);
+    await r.page.click('a[href*="/c/d/"] >> nth=0');
+    await checkDownloads(r, [files[0]], 'classicauto');
+    // Safari before iOS 13 can't save downloads: pictures are shown instead (then "Save Image").
+    const pic = await r.ctx.request.get(hrefs[1]);
+    const cd = pic.headers()['content-disposition'] || '';
+    if (!/^inline/.test(cd) || pic.headers()['content-type'] !== 'image/jpeg') throw new Error('picture for an old iPhone: ' + cd);
+    if (sha(Buffer.from(await pic.body())) !== files[1].hash) throw new Error('picture corrupted');
+    if ((await state(s)).phase !== 'classic') throw new Error('the sender is not in Classic mode');
+    assertClean([s, r]);
+  },
+
+  // Web Crypto is there but can't do everything (HKDF): the app itself switches to Classic.
+  async classichkdf() {
+    const files = [makeFile('hkdf less.bin', 300 * 1024 + 1)];
+    const s = await peer('sender', 'sender');
+    const link = await startSender(s, files);
+    const r = await peer('receiver', 'receiver without HKDF');
+    await r.ctx.addInitScript(`(() => {
+      const orig = SubtleCrypto.prototype.importKey;
+      SubtleCrypto.prototype.importKey = function (format, data, alg) {
+        if (alg === 'HKDF' || (alg && alg.name === 'HKDF')) return Promise.reject(new DOMException('HKDF is not supported', 'NotSupportedError'));
+        return orig.apply(this, arguments);
+      };
+    })();`);
+    await r.page.goto(link);
+    await r.page.waitForURL(/\/c\/t\/\d{6}\//, { timeout: 30000 });
+    await modernAnswers(s, true);
+    await downloadAll(r, 'a[href*="/c/d/"]', 1);
+    await checkDownloads(r, files, 'classichkdf');
+    assertClean([s]);
+  },
+
+  // A PSP browser that runs JavaScript (like Tilefinch) is sent to Classic even with Web Crypto.
+  async classicpsp() {
+    const files = [makeFile('for tilefinch.mp3', 640 * 1024 + 7)];
+    const s = await peer('sender', 'sender');
+    const link = await startSender(s, files);
+    const r = await peer('receiver', 'PSP with JavaScript', { userAgent: 'Mozilla/5.0 (PlayStation Portable; Tilefinch) AppleWebKit/537.36 (KHTML, like Gecko)' });
+    await r.page.goto(link);
+    await r.page.waitForURL(/\/c\/t\/\d{6}\//, { timeout: 30000 });
+    const asked = await modernAnswers(s, true);
+    if (!/PSP \(Tilefinch\)/.test(asked)) throw new Error('device not named: ' + asked);
+    await downloadAll(r, 'a[href*="/c/d/"]', 1);
+    await checkDownloads(r, files, 'classicpsp');
+    assertClean([s, r]);
+  },
+
+  // The app itself doesn't start in this browser (here: it never loads): Classic after the page has loaded.
+  async classicnoapp() {
+    const files = [makeFile('no app here.txt', 4321)];
+    const s = await peer('sender', 'sender');
+    const link = await startSender(s, files);
+    const r = await peer('receiver', 'browser that cannot run app.js');
+    await r.page.route(/\/app\.js/, (route) => route.abort());
+    await r.page.goto(link);
+    await r.page.waitForURL(/\/c\/t\/\d{6}\//, { timeout: 30000 });
+    await modernAnswers(s, true);
+    await downloadAll(r, 'a[href*="/c/d/"]', 1);
+    await checkDownloads(r, files, 'classicnoapp');
+    r.errors = r.errors.filter((e) => !/ERR_FAILED|Failed to load resource/.test(e)); // the blocked app.js
+    assertClean([s, r]);
+  },
+
+  // The sender says no: the old device is told, and nothing is uploaded.
+  async classicdeny() {
+    const files = [makeFile('not for you.txt', 999)];
+    const s = await peer('sender', 'sender');
+    await startSender(s, files);
+    const code = (await state(s)).code;
+    const o = await oldDevice('PSP');
+    await o.page.goto(CLASSIC + '/c/r?code=' + code);
+    await modernAnswers(s, false);
+    await until(async () => /declined/.test(await pageText(o)), 'the PSP to be told', 30000);
+    const st = await state(s);
+    if (st.phase !== 'waiting' || st.queued !== 1) throw new Error('the sender should still be waiting with its file: ' + JSON.stringify(st));
+    // A wrong code is explained, not an error page.
+    await o.page.goto(CLASSIC + '/c/r?code=000000');
+    if (!/no session with the code/.test(await pageText(o))) throw new Error('wrong code: ' + (await pageText(o)).slice(0, 200));
+    assertClean([s]);
+  },
+
+  // Messages for a device whose server connection is down wait for it: the PSP asks while the
+  // sender reconnects, and the modern receiver is allowed while it reconnects.
+  async classicresume() {
+    const files = [makeFile('while away.bin', 512 * 1024 + 3)];
+    const s = await peer('sender', 'sender');
+    await startSender(s, files);
+    const code = (await state(s)).code;
+    const o = await oldDevice('PSP');
+    await s.page.evaluate(() => window.__qsend.debug.dropSignal());
+    await o.page.goto(CLASSIC + '/c/r?code=' + code);
+    await modernAnswers(s, true);
+    await downloadAll(o, 'a[href*="/c/d/"]', 1);
+    await checkDownloads(o, files, 'classicresume (to the PSP)');
+
+    const back = [makeFile('from the psp.jpg', 256 * 1024 + 1)];
+    const a = await oldDevice('PSP 2');
+    await a.page.goto(CLASSIC + '/c');
+    await (await a.page.$$('input[type=file]'))[0].setInputFiles(payload(back));
+    await Promise.all([a.page.waitForNavigation(), a.page.click('input[type=submit][value=Send]')]);
+    const code2 = ((await a.page.textContent('.code')) || '').replace(/\D/g, '');
+    const r = await peer('receiver', 'receiver');
+    await r.page.goto(pageUrl);
+    await r.page.fill('#code-input', code2);
+    await r.page.click('#join-btn');
+    await waitPhase(r, ['classic']);
+    await r.page.evaluate(() => window.__qsend.debug.dropSignal());
+    await oldAllows(a, 'PSP');
+    await downloadAll(r, 'a.classic-save', 1);
+    await checkDownloads(r, back, 'classicresume (from the PSP)');
+    // The receiver leaving doesn't end the PSP's session.
+    await r.page.click('#reset-btn');
+    await sleep(500);
+    await a.page.reload();
+    if (!/Allowed/.test(await pageText(a))) throw new Error('the PSP session ended when the receiver left: ' + (await pageText(a)).slice(0, 200));
+    assertClean([s, r]);
   },
 
   // ── Self-healing: each of these breaks a running transfer on purpose ──

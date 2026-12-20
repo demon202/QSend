@@ -60,7 +60,17 @@
  *   problems  {type:"relay-broken",rid,reason} to both sides
  * Data for a side that polls over HTTPS waits in memory until that side
  * confirms it (the next poll's "after"); nothing is written to storage.
+ *
+ * QSend Classic (classic.mjs) — plain HTML pages at "/" and "/c/…" for old
+ * devices that can't run the app (PSP, PS Vita, old phones), over http:// as
+ * well as https://. Those transfers are not end-to-end encrypted: the files
+ * are stored in the room until the session ends.
  */
+
+import {
+  CLASSIC, classicPath, classicHome, classicProblem, classicInRoom, classicMessage, classicPiece,
+  classicAppJoin, classicBlocksJoin, isClassicSenderRoom, typedCode,
+} from './classic.mjs';
 
 const PROTO = 2;
 const WAIT_TTL_MS = 15 * 60 * 1000;         // a new room waits this long for a receiver
@@ -73,6 +83,7 @@ const HTTP_PRESENCE_MS = 45 * 1000;         // an HTTP client counts as online t
 const MAILBOX_LIMIT = 200;
 const SIGNALING_TYPES = ['offer', 'answer', 'ice'];
 const RELAY_NOTICES = ['relay-open', 'relay-broken'];
+const CLASSIC_NOTICES = ['classic-join', 'classic-allowed', 'classic-got', 'classic-error', 'classic-ready', 'classic-denied'];
 const RELAY_MAX_UPLOAD = 4 * 1024 * 1024;   // largest relay upload or WebSocket message
 const RELAY_MAX_POLL = 4 * 1024 * 1024;     // most relay bytes one poll returns
 const RELAY_MAX_QUEUED = 32 * 1024 * 1024;  // relay bytes waiting for one side (memory is 128 MB)
@@ -136,9 +147,75 @@ async function handle(request, env) {
     return routeSocket(request, url, env);
   }
 
+  const classic = classicPath(url.pathname);
+  if (classic) return routeClassic(request, url, classic, env);
+
   return new Response('QSend signaling server (protocol v2)\n', {
+    status: 404,
     headers: { 'Content-Type': 'text/plain; charset=utf-8' },
   });
+}
+
+// ── QSend Classic pages (old devices) ─────────────────────────────
+
+// Best effort (per Worker instance): slows down anyone guessing codes.
+const attempts = new Map();
+function tooMany(request, kind, max) {
+  const ip = request.headers.get('CF-Connecting-IP') || 'local';
+  const now = Date.now();
+  const key = kind + ':' + ip;
+  const a = attempts.get(key);
+  if (!a || now > a.until) {
+    if (attempts.size > 5000) attempts.clear();
+    attempts.set(key, { n: 1, until: now + 60000 });
+    return false;
+  }
+  a.n++;
+  return a.n > max;
+}
+
+async function routeClassic(request, url, route, env) {
+  const secure = url.protocol === 'https:';
+  const view = { base: url.origin, insecure: !secure };
+  if (route.page === 'home') return classicHome(view);
+  const forward = (code, path, body) => {
+    const headers = new Headers();
+    for (const h of ['User-Agent', 'Content-Type', 'Range']) {
+      const v = request.headers.get(h);
+      if (v) headers.set(h, v);
+    }
+    headers.set('X-QSend-Base', url.origin);
+    headers.set('X-QSend-Home', url.host); // the home page is at "/" here
+    headers.set('X-QSend-Secure', secure ? '1' : '0');
+    const method = body === undefined ? request.method : 'POST';
+    // redirect: 'manual' — the room's 302s go back to the browser (following them here would resend the upload).
+    return roomStub(env, code).fetch(new Request('https://room.internal/classic' + path, { method, headers, body: method === 'POST' ? body : null, redirect: 'manual' }));
+  };
+  try {
+    if (route.page === 'join') {
+      if (tooMany(request, 'join', 30)) return classicProblem('Too many attempts. Wait a minute, then try again.', 429, view);
+      const code = typedCode(url.searchParams.get('code'));
+      if (!code) return classicProblem('Please type the 6-digit code shown on the other device.', 400, view);
+      return await forward(code, '/c/r?code=' + code, null);
+    }
+    if (route.page === 'send') {
+      if (request.method !== 'POST') return Response.redirect(url.origin + '/c', 302);
+      if (tooMany(request, 'send', 10)) return classicProblem('Too many uploads. Wait a minute, then try again.', 429, view);
+      for (let attempt = 0; attempt < 12; attempt++) {
+        const code = randomCode();
+        const res = await forward(code, '/reserve?code=' + code, null);
+        if (res.status === 409) continue;
+        if (!res.ok) break;
+        const { ticket } = await res.json();
+        return await forward(code, '/upload?code=' + code + '&ticket=' + encodeURIComponent(ticket), request.body);
+      }
+      return classicProblem(MSG.retry, 503, view);
+    }
+    return await forward(route.code, url.pathname + url.search, request.method === 'POST' ? request.body : undefined);
+  } catch (err) {
+    console.log('classic request failed:', err && err.message);
+    return classicProblem(MSG.retry, 503, view);
+  }
 }
 
 function roomStub(env, code) {
@@ -189,14 +266,15 @@ async function routeSocket(request, url, env) {
 
 async function routeHttp(request, url, env, cors) {
   const op = url.pathname.slice(3);
-  if (['create', 'join', 'send', 'poll', 'leave', 'rsend', 'rpoll'].indexOf(op) === -1) return json({ error: 'Not found.', code: 'bad-request' }, 404, cors);
-  if (op === 'rsend') {
-    // Relay data: binary body, room code in the address, streamed to the room as is.
+  if (['create', 'join', 'send', 'poll', 'leave', 'rsend', 'rpoll', 'cput'].indexOf(op) === -1) return json({ error: 'Not found.', code: 'bad-request' }, 404, cors);
+  if (op === 'rsend' || op === 'cput') {
+    // Relay data, or a file for old devices: binary body, room code in the address, streamed to the room as is.
     const code = url.searchParams.get('code') || '';
     if (!/^\d{6}$/.test(code)) return json({ error: 'That code is not valid.', code: 'bad-code' }, 400, cors);
-    if (Number(request.headers.get('Content-Length') || 0) > RELAY_MAX_UPLOAD + 65536) return json({ error: 'Request too large.', code: 'bad-request' }, 413, cors);
+    const limit = op === 'cput' ? CLASSIC.PIECE + 65536 : RELAY_MAX_UPLOAD + 65536;
+    if (Number(request.headers.get('Content-Length') || 0) > limit) return json({ error: 'Request too large.', code: 'bad-request' }, 413, cors);
     try {
-      return withCors(await roomStub(env, code).fetch(new Request('https://room.internal/h/rsend?code=' + code, { method: 'POST', body: request.body })), cors);
+      return withCors(await roomStub(env, code).fetch(new Request('https://room.internal/h/' + op + '?code=' + code, { method: 'POST', body: request.body })), cors);
     } catch (err) {
       console.log('room unavailable:', err && err.message);
       return json({ error: MSG.retry, code: 'retry' }, 503, cors);
@@ -211,7 +289,7 @@ async function routeHttp(request, url, env, cors) {
 
   const call = (code, creating) => roomStub(env, code).fetch(new Request('https://room.internal/h/' + op + '?code=' + code, {
     method: 'POST',
-    headers: creating ? { 'X-QSend-Create': '1' } : {},
+    headers: Object.assign(creating ? { 'X-QSend-Create': '1' } : {}, { 'X-QSend-UA': (request.headers.get('User-Agent') || '').slice(0, 300) }),
     body: text,
   }));
 
@@ -325,8 +403,29 @@ export class SessionStore {
 
   // ── WebSocket connections ───────────────────────────────────────
 
+  /** What classic.mjs needs from this room. */
+  classicCtx() {
+    return {
+      now: () => Date.now(),
+      getRoom: () => this.getRoom(),
+      putRoom: (room) => this.putRoom(room),
+      newRoom: (code, now) => this.newRoom(code, now),
+      alive: (room) => !!room && this.room === room,
+      armAlarm: (room) => this.armAlarm(room),
+      destroy: (reason) => this.destroy(reason),
+      deliver: (role, msg, room) => this.deliver(role, msg, room),
+      authorized: (room, role, token) => this.authorized(room, role, token),
+      store: {
+        get: (key) => this.ctx.storage.get(key),
+        put: (key, value) => this.ctx.storage.put(key, value),
+        sync: typeof this.ctx.storage.sync === 'function' ? () => this.ctx.storage.sync() : null,
+      },
+    };
+  }
+
   async fetch(request) {
     const url = new URL(request.url);
+    if (url.pathname.startsWith('/classic/')) return classicInRoom(request, url.pathname.slice(8), url.searchParams, this.classicCtx());
     if (url.pathname.startsWith('/h/')) return this.http(url.pathname.slice(3), url, request);
 
     const role = url.searchParams.get('role') === 'send' ? 'sender' : 'receiver';
@@ -361,7 +460,7 @@ export class SessionStore {
       await this.armAlarm(room);
       // Hand over what arrived while it was away (signaling only; presence news is stale by now).
       const box = await this.getMail(role);
-      const pending = box.items.filter((i) => i.msg && (SIGNALING_TYPES.indexOf(i.msg.type) !== -1 || RELAY_NOTICES.indexOf(i.msg.type) !== -1)).map((i) => i.msg);
+      const pending = box.items.filter((i) => i.msg && (SIGNALING_TYPES.indexOf(i.msg.type) !== -1 || RELAY_NOTICES.indexOf(i.msg.type) !== -1 || CLASSIC_NOTICES.indexOf(i.msg.type) !== -1)).map((i) => i.msg);
       if (box.items.length) await this.putMail(role, { seq: box.seq, items: [] });
       const response = this.acceptSocket(role, { token }, [{
         type: 'resumed',
@@ -377,7 +476,8 @@ export class SessionStore {
     // 3) A receiver joins with the code. It becomes "the" receiver when it sends {type:"join"}.
     if (role !== 'receiver') return rejectSocket('Bad request.', 'bad-request');
     if (room.receiverToken && !this.sameJoiner(room, jid)) return rejectSocket(MSG.busy, 'busy');
-    return this.acceptSocket('receiver', { token: null });
+    if (classicBlocksJoin(room)) return rejectSocket(MSG.busy, 'busy');
+    return this.acceptSocket('receiver', { token: null, ua: (request.headers.get('User-Agent') || '').slice(0, 300) });
   }
 
   acceptSocket(role, attachment, firstMessages, replaceExisting, firstBinary) {
@@ -424,7 +524,7 @@ export class SessionStore {
         if (att.role !== 'receiver') return send(ws, { type: 'error', message: 'Bad request.' });
         if (String(msg.code) !== room.code) return send(ws, { type: 'error', message: 'Wrong code.', code: 'bad-code' });
         const rejoin = !!room.receiverToken && att.token !== room.receiverToken && this.sameJoiner(room, msg.jid);
-        if (room.receiverToken && att.token !== room.receiverToken && !rejoin) {
+        if ((room.receiverToken && att.token !== room.receiverToken && !rejoin) || classicBlocksJoin(room)) {
           send(ws, { type: 'error', message: MSG.busy, code: 'busy' });
           try { ws.close(4003, 'busy'); } catch (e) { /* ignore */ }
           return;
@@ -441,6 +541,12 @@ export class SessionStore {
             }
           }
         }
+        if (isClassicSenderRoom(room)) {
+          // The files come from an old device (QSend Classic): it has to allow this one.
+          const classic = await classicAppJoin(room, this.classicCtx(), att.ua);
+          send(ws, { type: 'joined', token: room.receiverToken, proto: PROTO, peer: false, serverRelay: false, classic, ice: { iceServers: [] } });
+          return;
+        }
         send(ws, { type: 'joined', token: room.receiverToken, proto: PROTO, peer: this.online('sender', room) > 0, serverRelay: true, ice: await clientIce(this.env) });
         await this.deliver('sender', rejoin
           ? { type: 'peer-joined', resumed: true }
@@ -456,11 +562,18 @@ export class SessionStore {
         return;
 
       case 'done':
+        // A receiver leaving an old device's Classic session doesn't end it for the others.
+        if (att.role === 'receiver' && isClassicSenderRoom(room)) return;
         await this.destroy('closed');
         return;
 
       case 'relay-open':
         if (att.role === 'sender') await this.openRelay(room, msg.rid);
+        return;
+
+      case 'classic-allow':
+      case 'classic-deny':
+        await classicMessage(att.role, msg, this.classicCtx(), room);
         return;
 
       default:
@@ -492,6 +605,7 @@ export class SessionStore {
       return role === 'sender' || attachmentOf(s).token === room.receiverToken;
     });
     if (sameDeviceStillHere) return; // it was replaced by a resumed connection
+    if (isClassicSenderRoom(room)) return; // an old device's files stay until the Classic session ends
 
     await this.deliver(other(role), { type: 'peer-disconnected' }, room);
 
@@ -507,6 +621,7 @@ export class SessionStore {
 
   async http(op, url, request) {
     if (op === 'rsend') return this.relayUpload(request);
+    if (op === 'cput') return classicPiece(request, this.classicCtx());
     let body = {};
     try { body = (await request.json()) || {}; } catch (e) { body = {}; }
     const now = Date.now();
@@ -532,8 +647,13 @@ export class SessionStore {
     if (op === 'join') {
       const resuming = !!room.receiverToken;
       if (resuming && !this.authorized(room, 'receiver', body.token) && !this.sameJoiner(room, body.jid)) return json({ error: MSG.busy, code: 'busy' }, 409);
+      if (classicBlocksJoin(room)) return json({ error: MSG.busy, code: 'busy' }, 409);
       if (!resuming) await this.pair(room, body.jid);
       this.seen.receiver = now;
+      if (isClassicSenderRoom(room)) {
+        const classic = await classicAppJoin(room, this.classicCtx(), request.headers.get('X-QSend-UA') || '');
+        return json({ token: room.receiverToken, proto: PROTO, peer: false, serverRelay: false, classic, ice: { iceServers: [] } });
+      }
       await this.deliver('sender', resuming
         ? { type: 'peer-joined', resumed: true }
         : { type: 'peer-joined', app: typeof body.app === 'string' ? body.app.slice(0, 24) : null }, room);
@@ -554,11 +674,16 @@ export class SessionStore {
       const msgs = Array.isArray(body.msgs) ? body.msgs.slice(0, 50) : [];
       for (const msg of msgs) {
         if (msg && msg.type === 'done') {
+          if (role === 'receiver' && isClassicSenderRoom(room)) return json({ ok: true });
           await this.destroy('closed');
           return json({ ok: true });
         }
         if (msg && msg.type === 'relay-open') {
           if (role === 'sender') await this.openRelay(room, msg.rid);
+          continue;
+        }
+        if (msg && (msg.type === 'classic-allow' || msg.type === 'classic-deny')) {
+          await classicMessage(role, msg, this.classicCtx(), room);
           continue;
         }
         await this.forwardSignal(role, msg, room);
@@ -567,7 +692,7 @@ export class SessionStore {
     }
 
     if (op === 'leave') {
-      await this.destroy('closed');
+      if (role !== 'receiver' || !isClassicSenderRoom(room)) await this.destroy('closed');
       return json({ ok: true });
     }
 

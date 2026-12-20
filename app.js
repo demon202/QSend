@@ -20,7 +20,7 @@
   // 1. CONFIG
   // ════════════════════════════════════════════════════════════════
 
-  const VERSION = '2.0.5';
+  const VERSION = '2.1.0';
   const PROTO = 2; // wire protocol: both devices must speak the same one
 
   // Production signaling server (Cloudflare Worker in server/).
@@ -103,6 +103,17 @@
       return '';
     }
   })();
+
+  // QSend Classic, for old devices (PSP, PS Vita, old phones), is served by the
+  // signaling server: this is the address to type there.
+  const CLASSIC_HOME = (function () {
+    try {
+      return new URL(HTTP_BASE).host + (LOCAL ? '/c' : '');
+    } catch (e) {
+      return '';
+    }
+  })();
+  const CLASSIC_PIECE = 4 << 20; // bytes per upload request when sending to an old device
 
   const SAS_SYMBOLS = [
     '🐶', '🐱', '🦊', '🐻', '🐼', '🐨', '🐯', '🦁', '🐮', '🐷', '🐸', '🐵', '🐔', '🐧', '🦉', '🐴',
@@ -2532,6 +2543,11 @@
     peerOnline: true,
     sessionGone: false,
     watchdog: null,
+    // QSend Classic (old devices; see onClassicJoin / onClassicJoined)
+    classic: null,      // sender: {files, pl, uploading, uploaded, got[]} once an old device is allowed
+    classicQueue: [],   // sender: old devices waiting for an answer
+    classicAsking: null,
+    classicRx: null,    // receiver: the files come from an old device
   };
 
   // Phases
@@ -2539,6 +2555,8 @@
   //   receiver: idle → joining → connecting → securing → [confirm] → ready → receiving ⇄ received
   //   both:     → ended | error
   //   A broken connection goes back to "connecting" and heals itself (connectionLost).
+  //   QSend Classic: sender waiting → classic (old devices download from the server);
+  //   receiver joining → classic (the files come from an old device).
   const SEND_CAN_ADD = ['waiting', 'confirm', 'sending', 'linked'];
 
   function setPhase(p) {
@@ -2564,7 +2582,8 @@
     UI.show('create-btn', !S.mode || (send && p === 'creating'));
     $('create-btn').disabled = !S.files.length || p === 'creating';
     $('create-btn').textContent = p === 'creating' ? 'Creating…' : 'Get share code';
-    UI.show('send-share', send && p === 'waiting');
+    UI.show('send-share', send && (p === 'waiting' || p === 'classic'));
+    $('send-share').classList.toggle('classic', p === 'classic');
     UI.show('start-btn', send && p === 'confirm');
     $('start-btn').disabled = S.localOk;
     $('start-btn').textContent = S.localOk ? 'Waiting for the receiver to confirm…' : 'Symbols match — start transfer';
@@ -2780,6 +2799,10 @@
       const msg = await sig.start('recv', code);
       if (S.signal !== sig) return;
       startWatchdog();
+      if (msg.classic) {
+        onClassicJoined(msg.classic);
+        return;
+      }
       if (msg.peer === false) S.peerOnline = false;
       if (S.phase !== 'joining') return; // the connection is already being set up
       setPhase('connecting');
@@ -2927,6 +2950,12 @@
       if (S.mode === 'send' && m.peer && ['waiting', 'connecting'].indexOf(S.phase) !== -1 && !isP2POpen()) onPeerJoined({ resumed: true });
     });
     sig.on('lost', () => { if (mine()) onServerLost(); });
+    sig.on('classic-join', (m) => { if (mine()) onClassicJoin(m); });
+    sig.on('classic-allowed', (m) => { if (mine()) onClassicAllowed(m); });
+    sig.on('classic-got', (m) => { if (mine()) onClassicGot(m); });
+    sig.on('classic-error', (m) => { if (mine()) onClassicError(m); });
+    sig.on('classic-ready', (m) => { if (mine() && m) showClassicFiles(m.ticket, m.files); });
+    sig.on('classic-denied', () => { if (mine()) fail(new QError('server', 'The old device declined to send its files to this one.')); });
     sig.on('relay-open', (m) => { if (mine()) onRelayOpen(m); });
     sig.on('relay-broken', (m) => {
       if (mine() && S.relay && (!m.rid || m.rid === S.relay.rid)) S.relay.lost('the server stopped relaying (' + (m.reason || '?') + ')');
@@ -3197,6 +3226,231 @@
     fail(new QError('server', 'Lost the connection to the QSend server. Check your internet connection and start again.'));
   }
 
+  // ── QSend Classic: old devices ─────────────────────────────────
+  // Old browsers (PSP, PS Vita, old phones) can't run this app, so the server
+  // gives them plain pages (server/classic.mjs). Those transfers are NOT end-to-
+  // end encrypted: the files go through the server. The device that has the
+  // files has to allow each old device.
+
+  /** Sender: an old device entered our code on a QSend Classic page. */
+  function onClassicJoin(m) {
+    if (S.mode !== 'send' || !m || typeof m.id !== 'string' || !S.signal) return;
+    const free = (S.phase === 'waiting' && S.files.length > 0) || (S.phase === 'classic' && S.classic);
+    if (!free) {
+      S.signal.send({ type: 'classic-deny', id: m.id });
+      Log.info('classic', 'declined an old device (' + (m.dev || '?') + '): this session is busy with another device');
+      return;
+    }
+    Log.info('classic', 'an old device asks for the files: ' + (m.dev || '?'));
+    S.classicQueue.push({ id: m.id, dev: String(m.dev || 'old device').slice(0, 60) });
+    nextClassicPrompt();
+  }
+
+  function nextClassicPrompt() {
+    if (S.classicAsking || !S.classicQueue.length) return;
+    const req = S.classicQueue.shift();
+    S.classicAsking = req;
+    const n = (S.classic ? S.classic.files : S.files).length;
+    UI.banner('warn', 'An old device (' + req.dev + ') wants ' + (n === 1 ? 'this file' : 'these ' + n + ' files') + ' through QSend Classic. '
+      + 'Classic is not end-to-end encrypted: the files go through the QSend server and stay there until this session ends '
+      + '(30 minutes after the last download at most). Only allow a device you know.', [
+      { label: 'Allow', primary: true, onClick: () => answerClassic(req, true) },
+      { label: 'Deny', onClick: () => answerClassic(req, false) },
+    ]);
+    $('banner').setAttribute('data-classic', req.id);
+  }
+
+  function answerClassic(req, allow) {
+    if (S.classicAsking !== req) return;
+    S.classicAsking = null;
+    $('banner').removeAttribute('data-classic');
+    UI.clearBanner();
+    if (S.mode === 'send' && S.signal) {
+      if (!allow) {
+        S.signal.send({ type: 'classic-deny', id: req.id });
+        Log.info('classic', 'denied ' + req.dev);
+      } else {
+        const first = !S.classic;
+        if (first) {
+          S.classic = { files: S.files.slice(), pl: null, uploading: false, uploaded: false, got: [] };
+          S.files = [];
+        }
+        S.signal.send({
+          type: 'classic-allow',
+          id: req.id,
+          files: first ? S.classic.files.map((f) => ({ name: f.name || 'file', size: f.size, type: f.type || '' })) : undefined,
+        });
+        Log.info('classic', 'allowed ' + req.dev + ' — the files go through the QSend server (not end-to-end encrypted)');
+        if (first) {
+          setPhase('classic');
+          UI.conn('relay', 'QSend Classic');
+          UI.enc('Not end-to-end encrypted (Classic)', false);
+          S.classic.pl = ProgressList('send-batches', S.classic.files);
+          UI.status('Getting the files ready for the old device…');
+          Wake.on();
+        }
+      }
+    }
+    nextClassicPrompt();
+  }
+
+  /** The server took the "allow": upload the files once (later devices share them). */
+  function onClassicAllowed(m) {
+    const c = S.classic;
+    if (S.mode !== 'send' || !c || c.uploading || c.uploaded) return;
+    classicUpload(c, Array.isArray(m && m.stored) ? m.stored : []).catch((e) => {
+      if (S.classic === c) fail(e);
+    });
+  }
+
+  async function classicUpload(c, stored) {
+    c.uploading = true;
+    const files = c.files;
+    const total = files.reduce((a, f) => a + f.size, 0);
+    let sent = 0;
+    UI.status('Uploading for the old device… keep QSend open.');
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      let off = Math.min(f.size, Math.max(0, Number(stored[i]) || 0));
+      sent += off;
+      c.pl.setState(i, 'active', f.size ? Math.floor((off / f.size) * 100) + '%' : 'Uploading');
+      while (off < f.size) {
+        const end = Math.min(f.size, off + CLASSIC_PIECE);
+        const bytes = new Uint8Array(await readBlob(f.slice(off, end)));
+        if (S.classic !== c) return;
+        const res = await classicPut(i, off, bytes);
+        if (S.classic !== c) return;
+        sent += res.stored - off;
+        off = res.stored;
+        c.pl.set(i, off, sent);
+      }
+      if (!c.got[i]) c.pl.setState(i, 'active', 'Ready — waiting for the old device');
+    }
+    c.uploading = false;
+    c.uploaded = true;
+    c.pl.finish(fmtBytes(total) + ' ready on the server');
+    Log.info('classic', 'uploaded ' + files.length + ' file(s), ' + fmtBytes(total) + ' for old devices');
+    if (c.got.filter(Boolean).length < files.length) {
+      UI.status('The files are ready. Waiting for the old device to download them — keep QSend open until it has.', 'ok');
+    }
+  }
+
+  /** One piece of a file → POST /h/cput (resumes where the server says it is). */
+  async function classicPut(i, off, bytes) {
+    const head = te.encode(JSON.stringify({ role: 'send', token: S.signal && S.signal.token, i, off }));
+    const body = new Uint8Array(4 + head.length + bytes.length);
+    new DataView(body.buffer).setUint32(0, head.length);
+    body.set(head, 4);
+    body.set(bytes, 4 + head.length);
+    let wait = 1000;
+    for (let attempt = 1; ; attempt++) {
+      let status = 0;
+      let data = null;
+      try {
+        const res = await fetch(HTTP_BASE + '/h/cput?code=' + S.code, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=UTF-8' }, // a "simple" request: no CORS preflight
+          body,
+          cache: 'no-store',
+          credentials: 'omit',
+        });
+        status = res.status;
+        data = await res.json().catch(() => null);
+      } catch (e) {
+        status = 0;
+      }
+      if (data && typeof data.stored === 'number' && (status === 200 || data.code === 'offset')) return data;
+      if (data && data.gone) throw new QError('expired');
+      if (status === 400 || status === 403 || status === 413) throw new QError('server', (data && data.error) || 'The QSend server refused the files.');
+      if (attempt >= 6) throw new QError('server', 'Could not upload the files for the old device. Check your internet connection and start again.');
+      Log.warn('classic', 'upload failed (' + (status || 'network') + '), retrying');
+      await new Promise((r) => setTimeout(r, wait));
+      wait = Math.min(wait * 2, 8000);
+    }
+  }
+
+  function onClassicGot(m) {
+    const c = S.classic;
+    if (!c || !m || typeof m.i !== 'number' || !c.files[m.i]) return;
+    if (!c.got[m.i]) Log.info('classic', 'an old device downloaded "' + (c.files[m.i].name || 'file') + '"');
+    c.got[m.i] = true;
+    c.pl.setState(m.i, 'done', 'Downloaded ✓');
+    if (c.files.every((f, i) => c.got[i])) {
+      UI.status('The old device has downloaded everything ✓ You can close QSend now (that deletes the files from the server), or let another old device enter the same code.', 'ok');
+      Wake.off();
+    }
+  }
+
+  function onClassicError(m) {
+    const text = (m && m.message) || 'The QSend server refused the old device.';
+    Log.warn('classic', text);
+    const c = S.classic;
+    if (c && !c.uploading && !c.uploaded) { // nothing uploaded yet: back to waiting
+      S.files = c.files;
+      S.classic = null;
+      $('send-batches').textContent = '';
+      $('send-batches').hidden = true;
+      setPhase('waiting');
+      UI.conn('wait', 'Waiting for receiver');
+      UI.enc('Not connected', false);
+    }
+    UI.banner('error', text);
+  }
+
+  /** Receiver: the code belongs to an old device that sent files with QSend Classic. */
+  function onClassicJoined(info) {
+    if (S.link) {
+      S.link.close();
+      S.link = null;
+    }
+    S.classicRx = info;
+    clearTimeout(S.waitTimer);
+    setPhase('classic');
+    UI.conn('relay', 'QSend Classic');
+    UI.enc('Not end-to-end encrypted (Classic)', false);
+    const dev = String(info.dev || 'old device').slice(0, 60);
+    Log.info('classic', 'these files come from an old device (' + dev + ') using QSend Classic');
+    UI.banner('warn', 'This code belongs to QSend Classic on an old device (' + dev + '). Its files are not end-to-end encrypted: they went through the QSend server.');
+    if (info.state === 'denied') {
+      fail(new QError('server', 'The old device declined to send its files to this one.'));
+    } else if (info.state === 'allowed' && info.ticket) {
+      showClassicFiles(info.ticket, info.files);
+    } else {
+      UI.status('Waiting for the ' + dev + ' to allow this device — press “Allow” on it.');
+    }
+  }
+
+  function showClassicFiles(ticket, files) {
+    if (S.mode !== 'recv' || typeof ticket !== 'string' || !Array.isArray(files)) return;
+    if (S.phase !== 'classic') setPhase('classic');
+    const box = $('recv-batches');
+    box.textContent = '';
+    box.hidden = false;
+    const list = el('ul', 'file-list');
+    files.forEach((f, k) => {
+      const i = typeof f.i === 'number' ? f.i : k;
+      const name = String(f.name || 'file');
+      const li = el('li', 'file-row');
+      li.setAttribute('data-state', 'done');
+      li.appendChild(el('div', 'file-icon', fileIcon(name, '')));
+      const main = el('div', 'file-main');
+      main.appendChild(el('div', 'file-name', name));
+      main.appendChild(el('div', 'file-meta', fmtBytes(Number(f.size) || 0)));
+      li.appendChild(main);
+      const actions = el('div', 'file-actions');
+      const a = el('a', 'btn ghost small classic-save', 'Save');
+      a.href = HTTP_BASE + '/c/d/' + S.code + '/' + encodeURIComponent(ticket) + '/' + i + '/' + encodeURIComponent(name);
+      a.setAttribute('download', name);
+      a.rel = 'noopener';
+      actions.appendChild(a);
+      li.appendChild(actions);
+      list.appendChild(li);
+    });
+    box.appendChild(list);
+    Log.info('classic', 'the old device allowed this one: ' + files.length + ' file(s) to save');
+    UI.status('Tap “Save” next to each file to download it.', 'ok');
+  }
+
   // ── Automatic recovery ─────────────────────────────────────────
 
   /**
@@ -3333,6 +3587,10 @@
     S.inc = null;
     S.sending = false;
     S.batch = null;
+    S.classic = null;
+    S.classicQueue = [];
+    S.classicAsking = null;
+    S.classicRx = null;
   }
 
   async function resetAll() {
@@ -3600,7 +3858,32 @@
     return true;
   }
 
+  /** Does this browser's Web Crypto do everything the encrypted mode needs? */
+  async function cryptoWorks() {
+    try {
+      const kp = await subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+      await subtle.exportKey('raw', kp.publicKey);
+      const bits = await subtle.deriveBits({ name: 'ECDH', public: kp.publicKey }, kp.privateKey, 256);
+      const ikm = await subtle.importKey('raw', bits, 'HKDF', false, ['deriveKey', 'deriveBits']);
+      const key = await subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(32), info: new Uint8Array(1) }, ikm, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+      await subtle.encrypt({ name: 'AES-GCM', iv: new Uint8Array(12) }, key, new Uint8Array(16));
+      await subtle.digest('SHA-256', new Uint8Array(1));
+      return true;
+    } catch (e) {
+      Log.warn('boot', 'Web Crypto is incomplete here: ' + ((e && e.message) || e));
+      return false;
+    }
+  }
+
+  /** This browser can't run the encrypted mode: QSend Classic (compat.js knows where it is). */
+  function goClassic(reason) {
+    Log.warn('boot', 'this browser can\'t run the encrypted mode (' + reason + ') — opening QSend Classic');
+    if (typeof window.QSEND_CLASSIC === 'function') window.QSEND_CLASSIC(reason);
+    else location.replace(HTTP_BASE + '/c');
+  }
+
   function boot() {
+    if (window.QSEND_COMPAT) return; // compat.js found this browser too old and is opening QSend Classic
     if (outdatedPage()) return;
     if (/[?&]fresh=\d+/.test(location.search)) {
       history.replaceState(null, '', location.pathname + location.search.replace(/([?&])fresh=\d+&?/, '$1').replace(/[?&]$/, '') + location.hash);
@@ -3612,6 +3895,10 @@
     setPhase('idle');
     UI.conn('idle', 'Ready');
 
+    if (!subtle && window.isSecureContext) { // no Web Crypto (and compat.js didn't catch it)
+      goClassic('Web Crypto');
+      return;
+    }
     const problem = environmentProblem();
     if (problem) {
       UI.banner('error', problem);
@@ -3622,18 +3909,26 @@
       return;
     }
 
-    if (!HAS_RTC) Log.warn('boot', 'WebRTC is turned off in this browser — transfers will go through the QSend server (still end-to-end encrypted)');
-    registerServiceWorker();
-    checkForUpdate();
-    takeSharedFiles();
-
-    if (!openLinkFromHash()) {
-      const legacy = new URLSearchParams(location.search).get('receive');
-      if (legacy && /^\d{6}$/.test(legacy)) {
-        $('code-input').value = legacy;
-        render();
+    $('classic-home').textContent = CLASSIC_HOME;
+    $('classic-link').href = HTTP_BASE + '/c';
+    cryptoWorks().then((ok) => {
+      if (!ok) {
+        goClassic('Web Crypto');
+        return;
       }
-    }
+      if (!HAS_RTC) Log.warn('boot', 'WebRTC is turned off in this browser — transfers will go through the QSend server (still end-to-end encrypted)');
+      registerServiceWorker();
+      checkForUpdate();
+      takeSharedFiles();
+
+      if (!openLinkFromHash()) {
+        const legacy = new URLSearchParams(location.search).get('receive');
+        if (legacy && /^\d{6}$/.test(legacy)) {
+          $('code-input').value = legacy;
+          render();
+        }
+      }
+    });
   }
 
   // Small hook for automated tests and remote debugging.
