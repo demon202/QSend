@@ -112,6 +112,8 @@ a { color: var(--cyan); }
 /* ── Intro ──────────────────────────────────────────── */
 .intro { margin-bottom: 1.4rem; }
 .intro h1 { font-family: var(--sans); font-weight: 800; font-size: clamp(1.35rem, 4.2vw, 2rem); color: var(--text-hi); line-height: 1.2; }
+/* Two lines in its own, wide font: keep them free, so nothing moves when that font arrives. */
+@media (max-width: 880px) { .intro h1 { min-height: 2.4em; } }
 .intro p { color: var(--text-dim); font-size: .85rem; margin-top: .4rem; max-width: 60ch; }
 body[data-mode="send"] .intro, body[data-mode="recv"] .intro { display: none; }
 
@@ -261,7 +263,7 @@ body[data-mode="send"] .panels, body[data-mode="recv"] .panels { grid-template-c
 .files-total { color: var(--text-dim); font-size: .72rem; text-align: right; }
 
 .bar { height: 5px; background: var(--bg); border: 1px solid var(--border); border-radius: 99px; overflow: hidden; margin-top: .35rem; }
-.bar-fill { height: 100%; width: 0; background: linear-gradient(90deg, var(--cyan-dim), var(--cyan)); border-radius: 99px; transition: width .2s linear; }
+.bar-fill { height: 100%; width: 0; background: linear-gradient(90deg, var(--cyan-dim), var(--cyan)); border-radius: 99px; } /* no transition: it would repaint at 60 fps for the whole transfer */
 .file-row[data-state="done"] .bar-fill { background: linear-gradient(90deg, #00805a, var(--green)); }
 .file-row[data-state="queued"] .bar { opacity: .5; }
 

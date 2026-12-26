@@ -44,6 +44,7 @@ export const CLASSIC = {
   MAX_TOTAL: 2 * 1024 * 1024 * 1024,      // bytes per session
   MAX_RX: 8,                              // devices that may ask for the files of one session
   TTL_MS: 30 * 60 * 1000,                 // kept this long after the last activity…
+  TOUCH_MS: 60 * 1000,                    // (to the minute)
   MAX_AGE_MS: 3 * 60 * 60 * 1000,         // …and never longer than this
   REFRESH_S: 5,                           // waiting pages reload themselves this often
   POST_LIMIT_TEXT: '100 MB',              // Cloudflare's free plan accepts requests up to this size
@@ -326,9 +327,16 @@ function newClassic(src) {
   return { src, files: [], rx: [], active: src === 'classic', uploading: false };
 }
 
-/** Activity keeps a Classic session alive (TTL_MS), up to MAX_AGE_MS after it started. */
+/**
+ * Activity keeps a Classic session alive (TTL_MS), up to MAX_AGE_MS after it started. In steps of a
+ * minute: waiting pages reload every few seconds, and each change is written to storage. Returns
+ * whether there is something to save.
+ */
 function touch(room, now) {
-  room.expiresAt = Math.max(room.expiresAt || 0, Math.min(now + CLASSIC.TTL_MS, room.createdAt + CLASSIC.MAX_AGE_MS));
+  const until = Math.min(now + CLASSIC.TTL_MS, room.createdAt + CLASSIC.MAX_AGE_MS);
+  if (until - (room.expiresAt || 0) < CLASSIC.TOUCH_MS) return false;
+  room.expiresAt = until;
+  return true;
 }
 
 function findRx(c, ticket) {
@@ -625,10 +633,7 @@ export async function classicInRoom(request, sub, query, ctx) {
   if (route.page === 'rx') {
     const rx = findRx(c, route.ticket);
     if (!rx) return classicProblem('This link is not valid.', 404, view);
-    if (c.active) {
-      touch(room, now);
-      await save(ctx, room);
-    }
+    if (c.active && touch(room, now)) await save(ctx, room);
     const who = c.src === 'app' ? 'the sending device' : 'the other device (' + esc(c.dev || 'old device') + ')';
     if (rx.state === 'denied') return htmlResponse(page('Declined', '<p class="err big">The other device declined.</p><p><a href="' + esc(view.base + '/c') + '">Back to QSend Classic</a></p>', view));
     if (rx.state === 'pending') {
@@ -678,8 +683,7 @@ export async function classicInRoom(request, sub, query, ctx) {
       'Content-Security-Policy': "sandbox; default-src 'none'",
     };
     if (status === 206) headers['Content-Range'] = 'bytes ' + start + '-' + end + '/' + f.size;
-    touch(room, now);
-    await save(ctx, room);
+    if (touch(room, now)) await save(ctx, room);
     if (request.method === 'HEAD') return new Response(null, { status, headers });
     if (!length) {
       await markGot(ctx, room, rx, route.i);
@@ -715,8 +719,7 @@ export async function classicInRoom(request, sub, query, ctx) {
   }
 
   // route.page === 'tx': the old sender's own page
-  touch(room, now);
-  await save(ctx, room);
+  if (touch(room, now)) await save(ctx, room);
   const pending = c.rx.filter((r) => r.state === 'pending');
   const allowed = c.rx.filter((r) => r.state === 'allowed');
   const host = view.home || (view.base || '').replace(/^https?:\/\//, '');

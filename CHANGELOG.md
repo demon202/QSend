@@ -1,5 +1,45 @@
 # Changelog
 
+## 2.2.0
+**Faster transfers.** Found with flame graphs and packet traces of real transfers between two browsers on a simulated network. Time for one transfer:
+
+| Network | Files | 2.1.0 | 2.2.0 |
+|---|---|---|---|
+| Same Wi-Fi (80 Mbit/s) | 10 MB | 10 s | 1.2 s |
+| | 60 MB | 16 s | 6.8 s |
+| | 200 MB | 30 s | 23 s |
+| Same Wi-Fi, 0.5 % packet loss | 60 MB | 22 s | 7.3 s |
+| Fast home network (400 Mbit/s) | 200 MB | 11 s | 7 s |
+| Between two homes (40 Mbit/s upload, 60 ms) | 10 MB | 35 s | 2.9 s |
+| | 60 MB | 48 s | 14 s |
+| Long distance (50 Mbit/s upload, 180 ms) | 60 MB | 231 s | 15 s |
+| Line that loses packets (50 Mbit/s, 80 ms, 0.3 %) | 60 MB | 187 s | 27 s |
+| Slow line (5 Mbit/s upload) | 8 MB | 14.5 s | 15 s |
+
+* **Why it was slow.** Browsers send into a WebRTC connection until the router's queue overflows, lose hundreds of packets at once, and then repair them one per round trip. On the same Wi-Fi every transfer stood almost still for 8 to 9 seconds right after it started, on long distances for minutes. Chrome and Firefox both do this.
+* **Paced sending.** QSend now limits what is on the way itself. It measures round trips and delivery speed for every frame and keeps the slowest link busy with a queue of about 40 ms, so in normal conditions nothing is lost. It adapts to slow lines, bursty Wi-Fi, small router buffers, a route that changes in the middle and others using the same line.
+* **Several connections for big batches** (from 8 MB on, direct connections only): when one loses packets and slows down, the others carry on, and what is stuck in one is sent again over the others. They are set up through the encrypted channel, carry frames of that same channel and are closed when the batch is done. If they can't be opened, the first connection carries everything, as before.
+* **Encryption side by side.** Frames now carry their number (authenticated, never used twice), so they are encrypted and decrypted in parallel, files are read ahead, and the receiver puts everything back in order and ignores repeats.
+* **Less work per megabyte.** The progress display was repainted 60 times a second and took a quarter of the CPU of a fast transfer; now 4 times a second. The connection log only touches the page while it is open.
+* Stopping a transfer reaches the other device at once instead of after the data on the way.
+* A list of thousands of files no longer has to fit into one message.
+* Both devices need 2.2.0 for this. With an older QSend on the other device everything works as it did there.
+
+**Fix: small files missing from the Downloads folder.** Chrome silently ignores a page that starts more than 10 downloads within a second: of 30 small files sent at once, only 10 were saved, although QSend said they all were. They are now saved in groups, and the page says when it is done.
+
+**Page load and disk writes**
+* The first visit downloaded everything twice (once for the page, once for the offline copy): 190 → 129 KB.
+* Later visits wait for one request instead of two rounds: ready in about 300 instead of 410 ms on a phone connection. A new release is still picked up with a single visit.
+* The service worker wrote every file to disk again on every visit, about 400 KB. Now it only writes what changed.
+* The QR code library is loaded when files are picked, not on every visit. Nothing on the page moves any more when the fonts arrive.
+
+**Server** (redeploy the worker: `npx wrangler deploy` in `server/`; the page also works with the 2.1.0 worker)
+* Fewer writes to Durable Object storage, which are limited to 100,000 rows a day on the free plan: a waiting old device wrote 2 rows every 5 seconds, now about 2 per minute; a session over the HTTPS fallback 26 instead of 45.
+
+**Checks**
+* New scenarios: several connections and their clean-up, connections that break in the middle, a device with an older QSend (direct and through the relay), long file lists and many downloads, and a leak check (12 transfers in the same two tabs must not leave connections, buffers or page elements behind). 60 MB transfers with real Safari in both directions.
+* `PARALLEL=2 npm test` runs the scenarios in two groups side by side. CI uses it, stops the checks of a superseded push, and runs the informational WebKit job only with what that build can do.
+
 ## 2.1.0
 **QSend Classic: old devices.** The PSP (stock browser and Tilefinch), the PS Vita, old iPhones and old Android phones can't run QSend's encrypted app — no Web Crypto, no WebRTC, JavaScript that is too old, and the stock PSP and Vita browsers can't even open HTTPS sites. They now use QSend Classic: plain HTML pages served by the QSend server (`/` and `/c/…`), no JavaScript needed, over http:// as well as https://.
 * **Automatic detection.** `compat.js`, written in old-style JavaScript so every browser can run it, checks what the browser can do (Web Crypto, modern JavaScript, a PSP/Vita user agent or a PSP-sized screen) before the app starts, and the app checks that Web Crypto can really do ECDH, HKDF and AES-GCM. Browsers that fall short, and browsers where the app doesn't start, are sent to Classic — with the code from the share link, so the sender is asked right away. It uses https:// when the old device can reach the server that way, plain http:// otherwise.

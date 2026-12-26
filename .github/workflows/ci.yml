@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+# A newer push makes the checks of the previous one pointless: stop them.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   check:
     name: Static checks
@@ -23,7 +28,6 @@ jobs:
 
   e2e:
     name: Transfer ${{ matrix.sender }} → ${{ matrix.receiver }}${{ matrix.transport && format(' over {0}', matrix.transport) || '' }}
-    needs: check
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
@@ -36,9 +40,10 @@ jobs:
           - { os: ubuntu-latest, sender: firefox, receiver: chromium, browsers: chromium firefox }
           - { os: ubuntu-latest, sender: chromium, receiver: firefox, browsers: chromium firefox }
           # Playwright's WebKit build (Safari's engine). In CI its WebRTC stack has
-          # not gathered any ICE candidates so far, so this job is informational;
-          # the "safari" job below tests the real Safari and is the one that counts.
-          - { os: macos-latest, sender: webkit, receiver: chromium, browsers: chromium webkit, experimental: true }
+          # not gathered any ICE candidates so far, so this job is informational and
+          # runs only what works without them; the "safari" job below tests the real
+          # Safari and is the one that counts.
+          - { os: macos-latest, sender: webkit, receiver: chromium, browsers: chromium webkit, experimental: true, only: 'link,manual,more,resume,bye,http,mixed,srelay,srelaymixed,nortc,older,manyfiles,classicsend,iphone' }
     continue-on-error: ${{ matrix.experimental == true }}
     steps:
       - uses: actions/checkout@v5
@@ -47,11 +52,12 @@ jobs:
           node-version: 22
       - name: Install dependencies
         run: |
-          npm install --prefix server --omit=dev --no-audit --no-fund
+          npm install --prefix server --omit=dev --no-audit --no-fund & server=$!
           npm install --prefix tests --no-audit --no-fund
+          wait $server
       - name: Install browsers
         working-directory: tests
-        run: npx playwright install --with-deps ${{ matrix.browsers }}
+        run: npx playwright install --with-deps --only-shell ${{ matrix.browsers }}
       - name: Install a TURN server (for the relay test)
         if: runner.os == 'Linux'
         run: sudo apt-get install -y -q coturn
@@ -61,11 +67,12 @@ jobs:
           SENDER: ${{ matrix.sender }}
           RECEIVER: ${{ matrix.receiver }}
           TRANSPORT: ${{ matrix.transport }}
+          ONLY: ${{ matrix.only }}
+          PARALLEL: 2
         run: npm test
 
   safari:
     name: Transfer real Safari ⇄ Chrome
-    needs: check
     runs-on: macos-latest
     timeout-minutes: 20
     steps:
@@ -75,11 +82,12 @@ jobs:
           node-version: 22
       - name: Install dependencies
         run: |
-          npm install --prefix server --omit=dev --no-audit --no-fund
+          npm install --prefix server --omit=dev --no-audit --no-fund & server=$!
           npm install --prefix tests --no-audit --no-fund
+          wait $server
       - name: Install Chromium
         working-directory: tests
-        run: npx playwright install chromium
+        run: npx playwright install --only-shell chromium
       - name: Enable Safari automation
         run: sudo safaridriver --enable
       - name: Transfer real files between Safari and Chromium

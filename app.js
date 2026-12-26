@@ -8,7 +8,8 @@
  *
  * Sections
  *   1 config   2 utilities   3 log   4 signaling   5 WebRTC link
- *   5b server relay   6 secure channel   7 transfer   8 UI   9 controller   10 boot
+ *   5b server relay   5c extra connections   6 secure channel   7 transfer
+ *   7b paced sending   8 UI   9 controller   10 boot
  *
  * When releasing a new version bump VERSION here, in version.json, in sw.js,
  * and in the ?v= query strings in index.html.
@@ -20,8 +21,9 @@
   // 1. CONFIG
   // ════════════════════════════════════════════════════════════════
 
-  const VERSION = '2.1.0';
+  const VERSION = '2.2.0';
   const PROTO = 2; // wire protocol: both devices must speak the same one
+  const LEVEL = 1; // 1: numbered frames, paced sending, several connections (when both devices know it)
 
   // Production signaling server (Cloudflare Worker in server/).
   const PROD_SIGNAL_URL = 'wss://qsend-signal.qsend-test.workers.dev';
@@ -60,6 +62,17 @@
     LOW: 1 << 20,             // …and resume below this
     ACK: 1 << 20,             // receiver acknowledges every 1 MiB
     SLAB: 16 << 20,           // receiver groups data into 16 MiB Blobs
+    PAINT: 250,               // ms between updates of the progress display
+    // Paced sending (both devices at level 1)
+    READ_AHEAD: 4 << 20,      // file bytes being read while earlier ones are sent
+    QUEUE: 1 << 20,           // bytes encrypted in advance
+    AHEAD: 16 << 20,          // max bytes the receiver may have to hold back to keep the order
+    FRAMES: 2048,             // …and frames (many small files)
+    LANES: 4,                 // connections used for a big batch
+    LANES_MAX: 8,             // …and on lines that lose packets
+    LANES_FROM: 8 << 20,      // batches from this size get more than one
+    LANE_OPEN: 15000,         // ms for an extra connection to open
+    LANE_LOW: 16 << 10,       // refill a connection when the browser has this much left to send
   };
 
   const LOCAL = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname) || /\.localhost$/.test(location.hostname);
@@ -86,12 +99,15 @@
 
   // Tests on localhost can shorten timeouts and make the first connection of a
   // receiver silently drop everything (?stall=ms&hs=ms&blackhole=1).
-  const TEST = { blackholeFirst: false };
+  const TEST = { blackholeFirst: false, level: LEVEL, long: 48 << 10 };
   if (LOCAL) {
     const q = new URLSearchParams(location.search);
     if (Number(q.get('stall')) > 0) T.STALL = Number(q.get('stall'));
     if (Number(q.get('hs')) > 0) T.HANDSHAKE = Number(q.get('hs'));
     TEST.blackholeFirst = q.get('blackhole') === '1';
+    if (Number(q.get('lanes')) > 0) X.LANES = X.LANES_MAX = Number(q.get('lanes'));
+    if (q.get('level') === '0') TEST.level = 0;
+    if (Number(q.get('long')) > 0) TEST.long = Number(q.get('long'));
   }
 
   // Base URL of the server's HTTPS endpoints (fallback transport).
@@ -1358,8 +1374,9 @@
           relay: lt === 'relay' || rt === 'relay',
           local: lt === 'host' && rt === 'host',
           protocol: l && (l.protocol || l.transport),
+          rtt: pair.currentRoundTripTime > 0 ? pair.currentRoundTripTime * 1000 : 0,
         };
-        Log.info('p2p', 'route: ' + lt + ' ↔ ' + rt + ' over ' + (info.protocol || '?') + (info.relay ? ' (TURN relay)' : ''));
+        Log.info('p2p', 'route: ' + lt + ' ↔ ' + rt + ' over ' + (info.protocol || '?') + (info.relay ? ' (TURN relay)' : '') + (info.rtt ? ' · ' + Math.round(info.rtt) + ' ms' : ''));
         if (this.cb.onRoute) this.cb.onRoute(info);
       } catch (e) { /* stats are best-effort */ }
     }
@@ -1620,6 +1637,178 @@
   }
 
   // ════════════════════════════════════════════════════════════════
+  // 5c. EXTRA CONNECTIONS ("lanes") — a big batch is spread over several
+  //     WebRTC connections: when one of them loses packets and slows down,
+  //     the others keep going. They are set up through the encrypted channel
+  //     (not the server), carry frames of that same channel, and exist only
+  //     while the batch is being sent. If they can't be opened, nothing is
+  //     lost: the first connection carries everything.
+  // ════════════════════════════════════════════════════════════════
+
+  class Lanes {
+    constructor(opts) {
+      this.role = opts.role;
+      this.allowed = opts.allowed;
+      this.tell = opts.tell;           // sends a set-up message through the encrypted channel
+      this.onMessage = opts.onMessage; // (data, number)
+      this.onOpen = opts.onOpen;       // (dc, number)
+      this.onClose = opts.onClose;     // (number)
+      this.all = new Map();            // number → {i, pc, dc, timer, told, out, in, chain, open}
+      this.last = 0;                   // highest number used so far (never used twice)
+      this.pending = new Map();        // receiver: number → candidates that are here before the connection
+      this.closed = false;
+    }
+
+    /** Sender: open n more. */
+    async open(n) {
+      const cfg = await laneConfig();
+      for (let k = 0; k < n && !this.closed && this.last < 60000; k++) {
+        const l = this.create(++this.last, cfg);
+        this.wire(l, l.pc.createDataChannel('qsend-' + l.i, { ordered: true }));
+        this.run(l, async () => {
+          await l.pc.setLocalDescription(await l.pc.createOffer());
+          this.tell({ t: 'lane', i: l.i, sdp: l.pc.localDescription.sdp });
+          this.flush(l);
+        });
+      }
+    }
+
+    create(i, cfg) {
+      const pc = new RTCPeerConnection(cfg);
+      const l = { i, pc, dc: null, told: false, open: false, out: [], in: [], chain: Promise.resolve(), timer: null };
+      pc.onicecandidate = (e) => {
+        const c = e.candidate;
+        if (!c || !c.candidate) return;
+        const msg = { t: 'lane-ice', i, c: { candidate: c.candidate, sdpMid: c.sdpMid, sdpMLineIndex: c.sdpMLineIndex, usernameFragment: c.usernameFragment } };
+        if (l.told) this.tell(msg);
+        else l.out.push(msg);
+      };
+      pc.onconnectionstatechange = () => { if (pc.connectionState === 'failed') this.drop(i); };
+      l.timer = setTimeout(() => { if (!l.open) this.drop(i); }, X.LANE_OPEN);
+      this.all.set(i, l);
+      return l;
+    }
+
+    wire(l, dc) {
+      l.dc = dc;
+      dc.binaryType = 'arraybuffer';
+      dc.onmessage = (e) => this.onMessage(e.data, l.i);
+      const opened = () => {
+        if (l.open || this.all.get(l.i) !== l) return;
+        l.open = true;
+        clearTimeout(l.timer);
+        this.onOpen(dc, l.i);
+      };
+      dc.addEventListener('open', opened);
+      dc.addEventListener('close', () => this.drop(l.i));
+      if (dc.readyState === 'open') setTimeout(opened, 0);
+    }
+
+    /** One step after the other per connection; a failure only costs that connection. */
+    run(l, step) {
+      l.chain = l.chain.then(() => (this.all.get(l.i) === l ? step() : null)).catch((e) => {
+        Log.info('lanes', 'extra connection ' + l.i + ' failed', e && e.message);
+        this.drop(l.i);
+      });
+    }
+
+    flush(l) {
+      l.told = true;
+      l.out.forEach((m) => this.tell(m));
+      l.out = [];
+    }
+
+    async remote(l, type, sdp) {
+      await l.pc.setRemoteDescription({ type, sdp });
+      const q = l.in;
+      l.in = null;
+      for (const c of q) await l.pc.addIceCandidate(c).catch(() => {});
+    }
+
+    async handle(msg) {
+      if (this.closed) return;
+      if (msg.t === 'lane-end') {
+        this.clear();
+        return;
+      }
+      const i = msg.i;
+      if (!Number.isInteger(i) || i < 1 || i > 65535) return;
+      if (msg.t === 'lane') {
+        if (this.role !== 'receiver' || !this.allowed || typeof msg.sdp !== 'string' || i <= this.last || this.all.size >= 16) return;
+        this.last = i;
+        const early = [];
+        this.pending.set(i, early);
+        const cfg = await laneConfig();
+        if (this.closed || !this.pending.delete(i)) return; // the batch is over already
+        const lane = this.create(i, cfg);
+        lane.in = early;
+        lane.pc.ondatachannel = (e) => this.wire(lane, e.channel);
+        this.run(lane, async () => {
+          await this.remote(lane, 'offer', msg.sdp);
+          await lane.pc.setLocalDescription(await lane.pc.createAnswer());
+          this.tell({ t: 'lane-ok', i, sdp: lane.pc.localDescription.sdp });
+          this.flush(lane);
+        });
+        return;
+      }
+      const l = this.all.get(i);
+      if (msg.t === 'lane-ok') {
+        if (l && this.role === 'sender' && typeof msg.sdp === 'string') this.run(l, () => this.remote(l, 'answer', msg.sdp));
+      } else if (msg.t === 'lane-ice' && msg.c && typeof msg.c.candidate === 'string') {
+        if (!l) {
+          if (this.pending.has(i)) this.pending.get(i).push(msg.c);
+        } else {
+          this.run(l, () => (l.in ? l.in.push(msg.c) : l.pc.addIceCandidate(msg.c).catch(() => {})));
+        }
+      }
+    }
+
+    count() {
+      let n = 0;
+      this.all.forEach((l) => { if (l.open) n++; });
+      return n;
+    }
+
+    channel(i) {
+      const l = this.all.get(i);
+      return l && l.dc;
+    }
+
+    drop(i) {
+      const l = this.all.get(i);
+      if (!l) return;
+      this.all.delete(i);
+      clearTimeout(l.timer);
+      l.pc.onicecandidate = null;
+      l.pc.onconnectionstatechange = null;
+      l.pc.ondatachannel = null;
+      if (l.dc) {
+        l.dc.onmessage = null;
+        try { l.dc.close(); } catch (e) { /* ignore */ }
+      }
+      try { l.pc.close(); } catch (e) { /* ignore */ }
+      this.onClose(i, l.open);
+    }
+
+    clear() {
+      this.pending.clear();
+      Array.from(this.all.keys()).forEach((i) => this.drop(i));
+    }
+
+    close() {
+      this.closed = true;
+      this.clear();
+    }
+  }
+
+  /** Extra connections are direct ones: no TURN relay for them. */
+  async function laneConfig() {
+    const cfg = await getIceConfig();
+    const stun = cfg.iceServers.map((s) => ({ urls: [].concat(s.urls || []).filter((u) => /^stuns?:/i.test(u)) })).filter((s) => s.urls.length);
+    return { iceServers: stun };
+  }
+
+  // ════════════════════════════════════════════════════════════════
   // 6. SECURE CHANNEL — authenticated key exchange + AES-256-GCM frames
   //
   //   sender → {hello, commit = SHA-256(senderPub)}
@@ -1632,10 +1821,34 @@
   //         4-symbol security code.
   //   every frame: [kind][AES-GCM(counter IV, AAD=kind)] — reordered,
   //   replayed or modified frames fail to decrypt.
+  //
+  //   Level 1 (both hellos say x ≥ 1): the frames after "confirm" carry
+  //   their number, so they can be encrypted and decrypted side by side,
+  //   travel over several connections, and be sent again when one is stuck:
+  //     [u8 kind][u32 number][u8 hint][AES-GCM(IV from number, AAD = kind + number)]
+  //   The receiver handles them in the order of their numbers and ignores
+  //   repeats. Acknowledgements and urgent messages have their own numbers
+  //   (and IVs) and are handled as soon as they arrive. The hint says after
+  //   how many bytes the sender wants the next acknowledgement (0 = now).
   // ════════════════════════════════════════════════════════════════
 
   const KIND_CONTROL = 1;
   const KIND_DATA = 2;
+  const F_CONTROL = 0x11;     // JSON, in order
+  const F_DATA = 0x12;        // file bytes, in order
+  const F_PART = 0x13;        // first part(s) of a long JSON message
+  const F_ACK = 0x14;         // [u32 next number][f64 file bytes handled][f64 clock]([u16 connection][u32 frames arrived])*
+  const F_NOW = 0x15;         // JSON, handled right away
+  const F_HDR = 6;
+  const ACK_HDR = 20;
+  const F_STEP = 16384;       // unit of the hint
+  const F_LONG = TEST.long;   // JSON messages longer than this are sent in parts
+
+  function frameIv(kind, n) {
+    const iv = counterIv(n);
+    if (kind >= F_ACK) iv[0] = 1; // their own numbers must not repeat an IV
+    return iv;
+  }
 
   class SecureChannel {
     constructor(opts) {
@@ -1657,14 +1870,25 @@
       this.recvSeq = 0;
       this.peerConfirmed = false;
       this.keyed = false;
+      // Level 1
+      this.level = 0;
+      this.early = [];         // numbered frames that arrive while "confirm" is still being checked
+      this.recvNext = 1;       // next number to handle ("confirm" was 0)
+      this.held = new Map();   // number → frame that is being decrypted or waits for an earlier one
+      this.parts = [];
+      this.gotBytes = 0;       // file bytes handled
+      this.counts = new Map([[0, 0]]); // connection → frames arrived
+      this.unacked = 0;        // bytes arrived since the last acknowledgement
+      this.urgentSeq = 0;
+      this.urgentSeen = 0;
+      this.urgentRx = Promise.resolve();
+      this.urgentTx = Promise.resolve();
+      this.pipe = null;        // sender: paces what is sent
+      this.lanes = null;       // extra connections
     }
 
     start() {
-      this.dc.onmessage = (e) => {
-        if (this.blackhole) return;
-        const data = e.data;
-        this.rx = this.rx.then(() => this.receive(data)).catch((err) => this.fail(err));
-      };
+      this.dc.onmessage = (e) => this.arrived(e.data, 0);
       this.keysReady = (async () => {
         this.kp = await subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
         this.pub = new Uint8Array(await subtle.exportKey('raw', this.kp.publicKey));
@@ -1672,11 +1896,27 @@
       this.keysReady.then(async () => {
         if (this.role !== 'sender') return;
         const commit = new Uint8Array(await subtle.digest('SHA-256', this.pub));
-        this.sendJson({ t: 'hello', proto: PROTO, app: VERSION, role: 'sender', commit: b64u(commit), rt: this.resume ? this.resume.tag : null });
+        this.sendJson({ t: 'hello', proto: PROTO, app: VERSION, role: 'sender', commit: b64u(commit), rt: this.resume ? this.resume.tag : null, x: TEST.level });
       }).catch((err) => this.fail(err));
       this.timer = setTimeout(() => {
         if (this.state !== 'ready' && this.state !== 'failed' && this.state !== 'closed') this.fail(new QError('handshake-timeout'));
       }, T.HANDSHAKE);
+    }
+
+    /** A message from one of the connections (0 is the main one). */
+    arrived(data, lane) {
+      if (this.blackhole || this.state === 'failed' || this.state === 'closed') return;
+      if (this.level && typeof Blob !== 'undefined' && data instanceof Blob) { // (a browser that ignores binaryType)
+        data.arrayBuffer().then((buf) => this.arrived(buf, lane)).catch((err) => this.fail(err));
+        return;
+      }
+      if (this.level && data instanceof ArrayBuffer && data.byteLength && new Uint8Array(data, 0, 1)[0] >= F_CONTROL) {
+        if (this.early) this.early.push([data, lane]);
+        else this.onFrame(new Uint8Array(data), lane);
+        return;
+      }
+      if (lane) return;
+      this.rx = this.rx.then(() => this.receive(data)).catch((err) => this.fail(err));
     }
 
     async receive(data) {
@@ -1725,11 +1965,12 @@
       if (msg.t === 'hello') {
         if (msg.proto !== PROTO) throw new QError('version', null, 'peer app ' + msg.app);
         this.peerApp = typeof msg.app === 'string' ? msg.app : '?';
+        this.level = Math.min(TEST.level, Number(msg.x) || 0);
         if (this.role === 'receiver') {
           if (msg.role !== 'sender' || typeof msg.commit !== 'string') throw new QError('protocol');
           this.peerCommit = unb64u(msg.commit);
           this.usedResume = this.sameResume(msg.rt);
-          this.sendJson({ t: 'hello', proto: PROTO, app: VERSION, role: 'receiver', pub: b64u(this.pub), keyed: !!this.secret, rt: this.resume ? this.resume.tag : null });
+          this.sendJson({ t: 'hello', proto: PROTO, app: VERSION, role: 'receiver', pub: b64u(this.pub), keyed: !!this.secret, rt: this.resume ? this.resume.tag : null, x: TEST.level });
         } else {
           if (msg.role !== 'receiver' || typeof msg.pub !== 'string') throw new QError('protocol');
           this.peerPub = checkPub(unb64u(msg.pub));
@@ -1797,6 +2038,168 @@
       this.state = 'ready';
       clearTimeout(this.timer);
       this.cb.onReady({ keyed: this.keyed, sas: this.sas, peerApp: this.peerApp, resumed: this.usedResume, resume: this.nextResume });
+      const early = this.early;
+      this.early = null;
+      for (const [data, lane] of early) this.arrived(data, lane);
+    }
+
+    // ── Level 1 ──
+
+    async seal(kind, n, payload) {
+      const head = new Uint8Array(F_HDR - 1);
+      head[0] = kind;
+      new DataView(head.buffer).setUint32(1, n);
+      const ct = new Uint8Array(await subtle.encrypt({ name: 'AES-GCM', iv: frameIv(kind, n), additionalData: head }, this.sendKey, payload));
+      const frame = (this.pipe && this.pipe.spare(F_HDR + ct.length)) || new Uint8Array(F_HDR + ct.length);
+      frame.set(head);
+      frame[F_HDR - 1] = 255;
+      frame.set(ct, F_HDR);
+      return frame;
+    }
+
+    open(kind, n, u8) {
+      return subtle.decrypt({ name: 'AES-GCM', iv: frameIv(kind, n), additionalData: u8.subarray(0, F_HDR - 1) }, this.recvKey, u8.subarray(F_HDR));
+    }
+
+    onFrame(u8, lane) {
+      const kind = u8[0];
+      const forged = () => this.fail(new QError('auth', null, 'frame ' + n + ' failed authentication'));
+      if (u8.length < F_HDR + 16) {
+        this.fail(new QError('protocol', null, 'short frame'));
+        return;
+      }
+      const n = new DataView(u8.buffer, u8.byteOffset).getUint32(1);
+      if (kind === F_ACK) {
+        this.open(kind, n, u8).then((plain) => { if (this.pipe) this.pipe.onAck(new DataView(plain)); }, forged);
+        return;
+      }
+      if (kind === F_NOW) {
+        const job = this.open(kind, n, u8);
+        job.catch(() => {});
+        this.urgentRx = this.urgentRx.then(() => job.then((plain) => {
+          if (n <= this.urgentSeen || this.state !== 'ready') return;
+          this.urgentSeen = n;
+          this.onUrgent(JSON.parse(td.decode(plain)));
+        }, forged)).catch((err) => this.fail(err));
+        return;
+      }
+      const hint = u8[F_HDR - 1];
+      if (this.role === 'receiver') {
+        this.counts.set(lane, (this.counts.get(lane) || 0) + 1);
+        this.unacked += u8.length;
+        if (this.unacked >= hint * F_STEP) this.sendAck(lane);
+      }
+      if (n < this.recvNext || this.held.has(n)) return; // sent again over another connection
+      if (n - this.recvNext > 4 * X.FRAMES) {
+        this.fail(new QError('protocol', null, 'frame ' + n + ' is too far ahead'));
+        return;
+      }
+      this.held.set(n, null);
+      this.open(kind, n, u8).then((plain) => {
+        this.held.set(n, { kind, plain, ask: !hint });
+        this.handle();
+      }, forged);
+    }
+
+    /** Hand on what is complete, in the order it was sent. */
+    handle() {
+      try {
+        for (let f = this.held.get(this.recvNext); f && this.state === 'ready'; f = this.held.get(this.recvNext)) {
+          this.held.delete(this.recvNext);
+          this.recvNext++;
+          if (f.kind === F_DATA) {
+            this.gotBytes += f.plain.byteLength;
+            this.cb.onData(f.plain);
+          } else if (f.kind === F_PART) {
+            this.parts.push(new Uint8Array(f.plain));
+            if (this.parts.length > 1000) throw new QError('protocol', null, 'message too long');
+          } else if (f.kind === F_CONTROL) {
+            const text = concatBytes.apply(null, this.parts.concat(new Uint8Array(f.plain)));
+            this.parts = [];
+            this.cb.onControl(JSON.parse(td.decode(text)));
+          } else {
+            throw new QError('protocol', null, 'unknown frame kind ' + f.kind);
+          }
+          if (f.ask && this.role === 'receiver') this.sendAck(0);
+        }
+      } catch (err) {
+        this.fail(err);
+      }
+    }
+
+    onUrgent(msg) {
+      if (!msg || typeof msg.t !== 'string') throw new QError('protocol');
+      if (msg.t === 'ping') this.sendUrgent({ t: 'pong', at: msg.at });
+      else if (msg.t === 'pong') { if (this.pipe) this.pipe.onPong(Number(msg.at)); }
+      else if (/^lane/.test(msg.t)) this.laneSet().handle(msg).catch((e) => Log.info('lanes', 'could not apply a message', e && e.message));
+      else this.cb.onControl(msg);
+    }
+
+    /** Number the frame now, encrypt it alongside others, send it when it is ready. */
+    post(kind, payload, onSent) {
+      while (kind === F_CONTROL && payload.length > F_LONG) {
+        this.post(F_PART, payload.subarray(0, F_LONG)).catch(() => {});
+        payload = payload.subarray(F_LONG);
+      }
+      const n = this.sendSeq++;
+      if (this.pipe) return this.pipe.add(n, payload.length, kind === F_DATA, this.seal(kind, n, payload), onSent);
+      return this.seal(kind, n, payload).then((frame) => {
+        if (this.state !== 'ready' || this.dc.readyState !== 'open') throw new QError('closed');
+        this.dc.send(frame.buffer);
+      });
+    }
+
+    /** A message that must not wait behind file data. */
+    sendUrgent(obj) {
+      if (!this.level) return this.sendControl(obj);
+      const job = this.urgentTx.then(async () => {
+        const frame = await this.seal(F_NOW, ++this.urgentSeq, te.encode(JSON.stringify(obj)));
+        if (this.state !== 'ready' || this.dc.readyState !== 'open') throw new QError('closed');
+        this.dc.send(frame.buffer);
+      });
+      this.urgentTx = job.catch(() => {});
+      return job;
+    }
+
+    /** Receiver: say what has arrived — over the connection that just delivered, so it surely works. */
+    sendAck(lane) {
+      this.unacked = 0;
+      const out = new DataView(new ArrayBuffer(ACK_HDR + 6 * this.counts.size));
+      out.setUint32(0, this.recvNext);
+      out.setFloat64(4, this.gotBytes);
+      out.setFloat64(12, performance.now());
+      let at = ACK_HDR;
+      this.counts.forEach((c, i) => {
+        out.setUint16(at, i);
+        out.setUint32(at + 2, c);
+        at += 6;
+      });
+      this.seal(F_ACK, ++this.urgentSeq, new Uint8Array(out.buffer)).then((frame) => {
+        if (this.state !== 'ready') return;
+        const extra = lane && this.lanes && this.lanes.channel(lane);
+        const dc = extra && extra.readyState === 'open' ? extra : this.dc;
+        if (dc.readyState === 'open') dc.send(frame.buffer);
+      }).catch(() => {});
+    }
+
+    laneSet() {
+      if (!this.lanes) {
+        this.lanes = new Lanes({
+          role: this.role,
+          allowed: !this.dc.isRelay && HAS_RTC && !FORCE_RELAY, // through the relay, addresses stay private
+          tell: (msg) => { this.sendUrgent(msg).catch(() => {}); },
+          onMessage: (data, i) => this.arrived(data, i),
+          onOpen: (dc, i) => {
+            this.counts.set(i, 0);
+            if (this.pipe) this.pipe.addLane(i, dc);
+          },
+          onClose: (i) => {
+            this.counts.delete(i);
+            if (this.pipe) this.pipe.dropLane(i);
+          },
+        });
+      }
+      return this.lanes;
     }
 
     sendJson(obj) {
@@ -1804,7 +2207,8 @@
     }
 
     sendControl(obj) {
-      return this.sendFrame(KIND_CONTROL, te.encode(JSON.stringify(obj)));
+      const bytes = te.encode(JSON.stringify(obj));
+      return this.level && this.state === 'ready' ? this.post(F_CONTROL, bytes) : this.sendFrame(KIND_CONTROL, bytes);
     }
 
     sendData(bytes) {
@@ -1840,6 +2244,11 @@
       this.state = 'closed';
       clearTimeout(this.timer);
       if (this.dc) this.dc.onmessage = null;
+      if (this.pipe) this.pipe.stop();
+      if (this.lanes) this.lanes.close();
+      this.early = [];
+      this.held.clear();
+      this.parts = [];
     }
   }
 
@@ -1927,12 +2336,36 @@
         }
         Log.info('transfer', 'continuing at file ' + Math.min(from.i + 1, batch.files.length) + '/' + batch.files.length + (from.bytes ? ' from ' + fmtBytes(from.bytes) : ''));
       }
-      const { files, view } = batch;
-      let batchSent = from.bytes;
+      let before = from.bytes;
       for (let k = 0; k < from.i; k++) {
-        batchSent += files[k].size;
-        view.fileDelivered(k);
+        before += batch.files[k].size;
+        batch.view.fileDelivered(k);
       }
+      await this.sendFiles(batch, from, before);
+      return done.promise;
+    }
+
+    async readBlock(file, off, end) {
+      for (let tryNo = 1; ; tryNo++) {
+        let block;
+        try {
+          block = await readBlob(file.slice(off, end));
+        } catch (e) {
+          // Phones occasionally fail a read (e.g. right after returning from the background): retry briefly.
+          if (tryNo >= 3) throw new QError('read', 'Could not read “' + file.name + '”. If it was changed or moved, pick it again.');
+          Log.warn('transfer', 'read failed, retrying: ' + (e && e.message));
+          await this.sleep(300 * tryNo);
+          continue;
+        }
+        if (block.length !== end - off) throw new QError('read', 'Could not read “' + file.name + '” completely.');
+        return block;
+      }
+    }
+
+    /** One chunk after the other (for devices with QSend 2.1 and older; see PacedOutgoing). */
+    async sendFiles(batch, from, before) {
+      const { files, view } = batch;
+      let batchSent = before;
       for (let i = from.i; i < files.length; i++) {
         const file = files[i];
         view.fileStart(i);
@@ -1940,18 +2373,7 @@
         await this.chan.sendControl({ t: 'file', batch: batch.id, i, offset: off });
         while (off < file.size) {
           const end = Math.min(off + X.READ, file.size);
-          let block = null;
-          for (let tryNo = 1; !block; tryNo++) {
-            try {
-              block = await readBlob(file.slice(off, end));
-            } catch (e) {
-              // Phones occasionally fail a read (e.g. right after returning from the background): retry briefly.
-              if (tryNo >= 3) throw new QError('read', 'Could not read “' + file.name + '”. If it was changed or moved, pick it again.');
-              Log.warn('transfer', 'read failed, retrying: ' + (e && e.message));
-              await this.sleep(300 * tryNo);
-            }
-          }
-          if (block.length !== end - off) throw new QError('read', 'Could not read “' + file.name + '” completely.');
+          const block = await this.readBlock(file, off, end);
           for (let p = 0; p < block.length; p += this.chunk) {
             await this.room();
             const piece = block.subarray(p, Math.min(p + this.chunk, block.length));
@@ -1967,7 +2389,6 @@
       }
       await this.chan.sendControl({ t: 'end', batch: batch.id });
       view.allSent();
-      return done.promise;
     }
 
     onControl(msg) {
@@ -1995,9 +2416,12 @@
       if (msg.t === 'got') b.batch.view.fileDelivered(msg.i);
       else if (msg.t === 'done') {
         delete this.batches[msg.batch];
+        this.finished();
         b.done.resolve();
       }
     }
+
+    finished() { /* see PacedOutgoing */ }
 
     cancel() {
       this.cancelled = true;
@@ -2109,8 +2533,7 @@
           return;
         case 'end':
           if (!this.batch || msg.batch !== this.batch.id) throw new QError('protocol');
-          this.lastAck = this.total;
-          this.reply({ t: 'ack', bytes: this.total });
+          this.ack();
           this.reply({ t: 'done', batch: this.batch.id });
           if (!this.batch.finished) {
             this.batch.finished = true;
@@ -2134,13 +2557,20 @@
       if (f.received > f.size) throw new QError('protocol', null, 'more data than announced');
       if (f.partBytes >= X.SLAB) this.consolidate(f);
       // Every 1 MiB, and at least every 2 s on slow links (so a slow transfer never looks stuck).
+      // (At level 1 the channel does it.)
       const now = Date.now();
-      if (this.total - this.lastAck >= X.ACK || now - this.lastAckAt > 2000) {
-        this.lastAck = this.total;
+      if (!this.chan.level && (this.total - this.lastAck >= X.ACK || now - this.lastAckAt > 2000)) {
         this.lastAckAt = now;
-        this.reply({ t: 'ack', bytes: this.total });
+        this.ack();
       }
       this.view.progress(f, this.batch);
+    }
+
+    ack() {
+      this.lastAck = this.total;
+      if (!this.chan) return;
+      if (this.chan.level) this.chan.sendAck(0);
+      else this.reply({ t: 'ack', bytes: this.total });
     }
 
     consolidate(f) {
@@ -2167,10 +2597,775 @@
       f.file = file;
       f.url = URL.createObjectURL(file);
       this.cur = null;
-      this.lastAck = this.total;
-      this.reply({ t: 'ack', bytes: this.total });
+      if (!this.chan.level) this.ack();
       this.reply({ t: 'got', batch: this.batch.id, i: f.i });
       this.view.fileDone(f);
+    }
+  }
+
+  // ════════════════════════════════════════════════════════════════
+  // 7b. PACED SENDING — when both devices are at level 1.
+  //     A browser sends into a WebRTC connection until the router's queue
+  //     overflows, loses hundreds of packets at once, and then repairs them
+  //     one per round trip: seconds of crawling, minutes on long distances.
+  //     So QSend itself limits what is on the way: just enough to keep the
+  //     slowest link busy, with a queue of about 40 ms, and nothing is lost.
+  // ════════════════════════════════════════════════════════════════
+
+  /**
+   * How many bytes may be on the way (handed to the browser, not confirmed yet). For every frame:
+   *   whole = time from handing it to the browser until it had arrived and that was known here
+   *   path  = the same without the wait in the browser's own buffer
+   *   got   = bytes that arrived meanwhile; got / whole is a speed the path surely takes
+   * goal = the shortest round trip seen + Q + slack (time of one frame, gaps between bursts).
+   * About once per round trip: shrink when the path took longer than the goal, else grow to
+   * speed × goal if the window was the limit. (If not, WebRTC's own congestion control was.)
+   */
+  class Flow {
+    constructor() {
+      this.Q = this.Q0 = 40;      // ms of queue to aim for
+      this.w = 96 << 10;
+      this.min = 32 << 10;
+      this.cap = 8 << 20;
+      this.start = 70;            // at first, until a queue shows up, grow faster (ms instead of Q)
+      this.rttMin = Infinity;     // round trip of an empty path
+      this.rttMinAt = 0;
+      this.srtt = 0;
+      this.probe = null;
+      this.fall = null;
+      this.calmAt = 0;
+      this.best = 0;              // highest speed of the last 5 to 10 s, bytes per ms…
+      this.bestOld = 0;
+      this.bestAt = 0;
+      this.rateAt = 0;            // …measured over intervals that start here
+      this.rateBytes = 0;
+      this.slowAt = 0;            // since when it has been much slower than that
+      this.probedAt = 0;
+      this.probeAgain = 4000;     // ms
+      this.lanes = 1;             // connections in use
+      this.wasFull = true;        // the window was the limit in the last round
+      this.gap = 0;               // how long nothing arrives in between (Wi-Fi sends in bursts), ms
+      this.gapMax = 0;
+      this.gapFrom = 0;
+      this.lastAt = 0;
+      this.startRound(performance.now());
+    }
+
+    /** Bytes were confirmed: how fast is this path, and how evenly do they arrive? */
+    delivered(t, bytes, flying) {
+      if (flying && this.lastAt) this.gapMax = Math.max(this.gapMax, Math.min(25, t - this.lastAt));
+      this.lastAt = t;
+      if (t - this.gapFrom > Math.max(50, this.srtt)) {
+        this.gap = this.gap * 0.8 + this.gapMax * 0.2;
+        this.gapMax = 0;
+        this.gapFrom = t;
+      }
+      this.rateBytes += bytes;
+      const dt = t - this.rateAt;
+      if (dt < Math.max(100, this.srtt)) return;
+      if (dt < 2000) this.best = Math.max(this.best, this.rateBytes / dt);
+      if (this.rateBytes / dt > 0.7 * Math.max(this.best, this.bestOld)) this.slowAt = 0;
+      else if (!this.slowAt) this.slowAt = t;
+      this.rateAt = t;
+      this.rateBytes = 0;
+      if (t - this.bestAt > 5000) {
+        this.bestOld = this.best;
+        this.best = 0;
+        this.bestAt = t;
+      }
+    }
+
+    /** What a small frame itself takes to go through the slowest link (matters on slow lines only). */
+    own() {
+      const rate = Math.max(this.best, this.bestOld);
+      return rate ? Math.min(300, 16384 / rate) : 0;
+    }
+
+    /** What a round trip takes longer than the shortest one without there being a queue. */
+    slack() {
+      return Math.max(this.own(), this.gap);
+    }
+
+    limit() {
+      return this.probe ? Math.min(this.probe.w, this.w) : this.w;
+    }
+
+    /** The sender would like to send more than the window allows. */
+    full() {
+      if (!this.fullAt) this.fullAt = performance.now();
+    }
+
+    /** A small message made the round trip: a good first idea of the shortest one, and of where to start. */
+    hint(rtt) {
+      if (!(rtt > 0 && rtt < this.rttMin)) return;
+      this.rttMin = rtt;
+      this.rttMinAt = performance.now();
+      // (On long distances WebRTC's own slow start is the limit at first, not the window.)
+      if (!this.srtt) this.w = Math.round(Math.max(64, Math.min(1024, (rtt + 40) * (1.2 + Math.max(0, rtt - 60) / 30))) * 1024);
+    }
+
+    /**
+     * A frame arrived at the other device: sent = when it was handed to the browser, gone = when it
+     * left the browser's buffer, back = when its acknowledgement reached this browser (t: when the
+     * page got to it), got = bytes confirmed in between, flying = bytes on the way until now.
+     */
+    sample(t, back, sent, gone, got, flying) {
+      const own = this.own();
+      const whole = Math.max(0.5, back - sent);
+      const path = Math.max(0.5, back - gone);
+      this.srtt = this.srtt ? this.srtt * 0.9 + path * 0.1 : path;
+      if (this.probe) {
+        if (sent > this.probe.at) this.probe.min = Math.min(this.probe.min, whole);
+        if (t - this.probe.at > Math.max(60, 1.5 * this.probe.base) && this.probe.min < Infinity) {
+          // Much longer than before? Perhaps the queue didn't drain completely: only go half way.
+          const now = Math.max(1, this.probe.min - own);
+          this.rttMin = now > this.rttMin * 1.1 + 5 ? (this.rttMin + now) / 2 : Math.max(now, this.rttMin * 0.9);
+          this.rttMinAt = t;
+          this.probeAgain = this.probe.min > 0.75 * this.probe.base ? 20000 : 4000; // did it help?
+          this.probe = null;
+          this.fall = null;
+          this.startRound(t);
+        }
+        return;
+      }
+      if (whole <= this.rttMin * 1.05) {
+        this.rttMin = Math.min(this.rttMin, whole);
+        this.rttMinAt = t;
+      }
+      this.peak = Math.max(this.peak, flying);
+      if (sent > this.roundAt) {
+        this.path = Math.min(this.path, path);
+        this.fit = Math.max(this.fit, got / whole);
+        this.n++;
+      }
+      if (this.n >= 3) {
+        const slack = this.slack();
+        const goal = this.rttMin + this.Q + slack;
+        if (this.path > goal * (this.fullAt ? 1 : 1.15)) { // a queue builds up
+          this.start = 0;
+          this.set(Math.min(this.w, this.peak) * (1 + goal / this.path) / 2, t, this.path);
+        } else if (this.fullAt) { // the window was the limit
+          const fits = this.fit * (this.rttMin + Math.max(this.Q + slack, this.start));
+          const each = this.lanes > 1 ? this.lanes * (32 << 10) : 0; // several connections need something to do each
+          this.set(Math.max(this.w, Math.min(this.w * 2, Math.max(fits, each))), t, this.path);
+        } else { // no more than twice of what was used: nobody knows whether that would fit
+          this.set(Math.min(this.w, this.peak * 2), t, this.path);
+        }
+      }
+      // Drain the queue for a moment to measure the empty path again: now and then, and when the
+      // speed dropped (a longer path looks like a queue).
+      if (t - this.rttMinAt > 10000 || (this.slowAt && t - this.slowAt > 1000 && t - this.probedAt > this.probeAgain)) {
+        this.probedAt = t;
+        this.slowAt = 0;
+        this.probe = { at: t, base: this.srtt, min: Infinity, w: Math.max(this.min / 2, this.w * 0.4 * Math.min(1, this.rttMin / this.srtt + 0.2)) };
+      }
+      if (this.Q < this.Q0 && t - this.calmAt > 5000) {
+        this.Q = Math.min(this.Q0, this.Q * 1.1);
+        this.calmAt = t;
+      }
+    }
+
+    set(w, t, path) {
+      w = Math.max(this.min, Math.min(this.cap, w));
+      if (w < this.w || w === this.min) {
+        if (!this.fall) this.fall = { w: Math.min(this.w, this.peak || this.w), path, at: t };
+        const { fall } = this;
+        const rounds = (t - fall.at) / Math.max(20, this.srtt);
+        if (rounds >= 2 && w <= Math.max(this.min, fall.w * 0.62) && path >= fall.path * 0.85 && path > this.rttMin + this.Q * 1.3 + this.slack()) {
+          // Sending less did not shorten the round trip: the path got longer, or others fill it. That is the new normal.
+          this.rttMin = Math.max(1, path - this.Q / 2 - this.slack());
+          this.rttMinAt = t;
+          w = Math.max(w, fall.w * 0.9);
+          this.fall = null;
+        }
+      } else {
+        this.fall = null;
+      }
+      this.w = w;
+      this.wasFull = !!this.fullAt;
+      this.startRound(t);
+    }
+
+    startRound(t) {
+      this.roundAt = t;         // this round: frames sent from now on…
+      this.n = 0;               // …how many arrived
+      this.path = Infinity;     // …their shortest path time
+      this.fit = 0;             // …and the highest speed, bytes per ms
+      this.peak = 0;            // most bytes on the way
+      this.fullAt = 0;          // when the window was full
+    }
+
+    /** Data got stuck: this path takes less than we thought. (Several connections at once count as one event.) */
+    trouble() {
+      const t = performance.now();
+      this.start = 0;
+      if (t - this.calmAt < Math.max(1000, 4 * this.srtt)) return;
+      this.calmAt = t;
+      // Losses without a long queue: the router has a small buffer. (Else others fill it.)
+      if (this.srtt < this.rttMin + this.Q * 1.5 + this.slack()) this.Q = Math.max(15, this.Q * 0.7);
+      if (!this.fall) this.fall = { w: this.w, path: this.srtt, at: t };
+      this.w = Math.max(this.min, this.w * 0.7);
+      this.startRound(t);
+    }
+  }
+
+  /** Sends numbered frames over one or more connections, never more than the path takes. */
+  class Pipe {
+    constructor(chan, chunk) {
+      this.chan = chan;
+      this.relay = !!chan.dc.isRelay;
+      this.maxChunk = chunk;
+      this.flow = this.relay ? null : new Flow(); // the server relay has TCP's own control
+      this.queue = [];        // frames in order, encrypted or being encrypted
+      this.queued = 0;        // bytes in it
+      this.sealing = 0;
+      this.lanes = [];
+      this.next = 1;          // the receiver has handled every frame before this one
+      this.count = 0;         // frames sent
+      this.conf = 0;          // bytes confirmed, all connections together
+      this.sent = 0;          // file bytes sent…
+      this.acked = 0;         // …and handled by the receiver
+      this.lastAckAt = Date.now();
+      this.tight = 0;         // since when every connection is full although the path has room
+      this.lag = [Infinity, Infinity, 0]; // shortest time from the receiver's clock to ours (last 3 s, before that, since)
+      this.waiters = [];
+      this.stopped = null;
+      this.timer = null;
+      this.onSpeed = null;    // this path is fast enough for several connections
+      this.onTight = null;    // more connections would help
+      this.onStuck = null;    // (number) this one needs replacing
+      this.onAlone = null;    // the only connection doesn't get anything through
+      this.stats = { pings: 0, rescued: 0 };
+      this.pool = [];         // buffers of confirmed frames, to use again
+      this.poolSize = 0;
+      chan.pipe = this;
+      this.addLane(0, chan.dc);
+      if (this.flow) this.ping();
+    }
+
+    ping() {
+      this.stats.pings++;
+      this.chan.sendUrgent({ t: 'ping', at: performance.now() }).catch(() => {});
+    }
+
+    onPong(at) {
+      this.flow.hint(performance.now() - at);
+      if (this.stats.pings < 3) this.ping();
+    }
+
+    addLane(i, dc) {
+      if (this.stopped) return;
+      dc.bufferedAmountLowThreshold = this.relay ? X.LOW : X.LANE_LOW;
+      const lane = {
+        i,
+        dc,
+        out: [],       // sent, not confirmed: {n, frame, pos, at, wait}
+        wire: 0,       // index of the first one that is still in the browser's buffer
+        put: 0,        // bytes handed to the browser
+        conf: 0,       // …and confirmed
+        done: 0,       // frames confirmed
+        seen: performance.now(), // when the last confirmed frame had been sent (or the connection opened)
+        moved: 0,      // when it last got anything done…
+        left: 0,       // …seen by the bytes that had left the browser's buffer
+        stuck: false,
+        stuckAt: 0,
+        rescued: false, // what it owes was sent again over the others
+        low: () => this.pump(),
+      };
+      dc.addEventListener('bufferedamountlow', lane.low);
+      this.lanes.push(lane);
+      this.pump();
+    }
+
+    /** A buffer of that size that is no longer needed (saves allocating 64 KB for every frame). */
+    spare(size) {
+      if (size !== this.poolSize) {
+        if (size < 16384) return null;
+        this.pool = [];
+        this.poolSize = size;
+      }
+      return this.pool.pop();
+    }
+
+    /** A connection is gone: send what it still owed over the others. */
+    dropLane(i) {
+      const k = this.lanes.findIndex((l) => l.i === i);
+      if (k === -1) return;
+      const lane = this.lanes.splice(k, 1)[0];
+      lane.dc.removeEventListener('bufferedamountlow', lane.low);
+      if (!this.stopped && !lane.rescued) this.rescue(lane);
+    }
+
+    rescue(lane) {
+      let others = this.lanes.filter((l) => l !== lane && l.dc.readyState === 'open');
+      if (others.some((l) => !l.stuck)) others = others.filter((l) => !l.stuck);
+      if (!others.length) return; // the whole connection is gone: it will be replaced
+      lane.rescued = true;
+      let k = 0;
+      for (const f of lane.out) {
+        if (f.n < this.next) continue; // arrived anyway
+        this.stats.rescued++;
+        f.shared = true;
+        for (let tries = 0; tries < others.length && !this.put(others[k++ % others.length], f.n, f.frame, 0, true); tries++);
+        if (this.stopped) return;
+      }
+    }
+
+    /**
+     * Small frames while the window is small: they tell more often how the path is doing. If the
+     * window isn't the limit but this device is, big ones: less work per megabyte.
+     */
+    chunk() {
+      if (this.relay) return this.maxChunk;
+      const parts = this.flow.wasFull || this.flow.w < 256 << 10 ? 4 : 1;
+      const each = this.flow.w / (this.usable() * parts);
+      return Math.min(this.maxChunk, each >= 65536 && !this.flow.start ? 65536 : each >= 32768 ? 32768 : 16384);
+    }
+
+    /** Bytes to encrypt in advance. */
+    ahead() {
+      return this.flow ? Math.max(256 << 10, Math.min(X.QUEUE, this.flow.w * 4)) : X.QUEUE;
+    }
+
+    /** Queue a frame that is being encrypted. Resolves once it was sent. */
+    add(n, size, isData, sealed, onSent) {
+      const sent = deferred();
+      sent.promise.catch(() => {});
+      const f = { n, size, data: isData ? size : 0, frame: null, onSent, sent };
+      if (this.stopped) {
+        sent.reject(this.stopped);
+        return sent.promise;
+      }
+      this.queue.push(f);
+      this.queued += size;
+      this.sealing++;
+      sealed.then((frame) => {
+        this.sealing--;
+        f.frame = frame;
+        this.pump();
+      }, (e) => this.stop(new QError('protocol', null, e && e.message)));
+      return sent.promise;
+    }
+
+    /** Wait until there is room for more frames. */
+    async space() {
+      while (this.queued >= this.ahead()) {
+        if (this.stopped) throw this.stopped;
+        await new Promise((resolve) => this.waiters.push(resolve));
+      }
+      if (this.stopped) throw this.stopped;
+    }
+
+    /** Connections that take data. */
+    usable() {
+      let extra = 0;
+      for (const l of this.lanes) if (l.i && !l.stuck && l.dc.readyState === 'open') extra++;
+      return Math.max(1, extra);
+    }
+
+    /** Bytes on the way (what a stuck connection still owes was sent again over the others). */
+    flying() {
+      let sum = 0;
+      for (const l of this.lanes) if (!l.stuck) sum += l.put - l.conf;
+      return sum;
+    }
+
+    /** The connection with the least on the way. With enough others, the main one is kept free for messages. */
+    pick(size) {
+      let best = null;
+      const others = this.usable() > 1;
+      for (const l of this.lanes) {
+        if (l.stuck || l.dc.readyState !== 'open' || (!l.i && others)) continue;
+        // (Below LANE_LOW the browser reports nothing any more, so always fill up to there.)
+        if (l.dc.bufferedAmount > (this.relay ? X.HIGH : Math.max(size, X.LANE_LOW))) continue;
+        if (!best || l.put - l.conf < best.put - best.conf) best = l;
+      }
+      return best;
+    }
+
+    pump() {
+      if (this.stopped) return;
+      this.push();
+      if (this.waiters.length && this.queued < this.ahead()) this.wake();
+    }
+
+    /** Send as many frames as the window and the connections take. */
+    push() {
+      while (this.queue.length && this.queue[0].frame) {
+        const f = this.queue[0];
+        const size = f.frame.length;
+        const flying = this.flying();
+        if (flying && flying + size > (this.flow ? this.flow.limit() : X.WINDOW)) {
+          if (this.flow) this.flow.full();
+          this.tight = 0;
+          return;
+        }
+        if (this.sent - this.acked > X.AHEAD || this.count - this.next > X.FRAMES) return;
+        const lane = this.pick(size);
+        if (!lane) {
+          if (!this.tight) this.tight = performance.now();
+          return;
+        }
+        this.queue.shift();
+        this.queued -= f.size;
+        this.count = f.n;
+        if (this.sent === this.acked && !flying) this.lastAckAt = Date.now(); // nothing outstanding until now
+        // Ask for an acknowledgement about ten times per window, and for the last frame before a pause.
+        const every = this.relay ? X.ACK : Math.max(F_STEP, this.flow.limit() / 10);
+        if (!this.put(lane, f.n, f.frame, this.queue.length || this.sealing ? Math.max(1, Math.min(254, Math.floor(every / F_STEP))) : 0)) {
+          this.queue.unshift(f);
+          this.queued += f.size;
+          return;
+        }
+        this.sent += f.data;
+        if (f.onSent) f.onSent();
+        f.sent.resolve();
+      }
+      this.tight = 0; // nothing left to send
+    }
+
+    wake() {
+      const w = this.waiters;
+      this.waiters = [];
+      for (const fn of w) fn();
+    }
+
+    put(lane, n, frame, hint, shared) {
+      frame[F_HDR - 1] = hint;
+      try {
+        lane.dc.send(frame.buffer);
+      } catch (e) {
+        Log.info('transfer', 'connection ' + lane.i + ' did not take a frame', e && e.message);
+        lane.stuck = true;
+        if (!lane.i) this.stop(new QError('closed'));
+        return false;
+      }
+      const t = performance.now();
+      if (!lane.out.length) lane.moved = t;
+      lane.put += frame.length;
+      lane.out.push({ n, frame, pos: lane.put, at: t, wait: 0, conf: this.conf, shared: !!shared });
+      return true;
+    }
+
+    /** Note which frames still wait in the browser's buffer: that wait is not part of the round trip. */
+    look(l, t) {
+      const gone = l.put - l.dc.bufferedAmount + 2048;
+      for (; l.wire < l.out.length && l.out[l.wire].pos <= gone; l.wire++) {
+        const f = l.out[l.wire];
+        if (f.wait) f.wait = (f.wait + t) / 2; // it left some time since the last look
+      }
+      for (let k = l.wire; k < l.out.length; k++) l.out[k].wait = t;
+    }
+
+    /**
+     * When this acknowledgement reached the browser. The page may only get to it later, when it is
+     * busy, and what the browser reports about its buffers is just as old; so go by the receiver's clock.
+     */
+    arrival(t, clock) {
+      const lag = this.lag;
+      if (t - lag[2] > 3000) {
+        lag[1] = lag[0];
+        lag[0] = Infinity;
+        lag[2] = t;
+      }
+      lag[0] = Math.min(lag[0], t - clock);
+      return Math.min(t, clock + Math.min(lag[0], lag[1]));
+    }
+
+    onAck(dv) {
+      if (this.stopped || dv.byteLength < ACK_HDR) return;
+      const t = performance.now();
+      const back = this.arrival(t, dv.getFloat64(12));
+      if (this.flow) for (const l of this.lanes) this.look(l, back);
+      const flying = this.flying();
+      const next = dv.getUint32(0);
+      const bytes = dv.getFloat64(4);
+      const before = this.conf;
+      const samples = [];
+      for (let at = ACK_HDR; at + 6 <= dv.byteLength; at += 6) {
+        const i = dv.getUint16(at);
+        const arrived = dv.getUint32(at + 2);
+        const l = this.lanes.find((x) => x.i === i);
+        if (!l) continue;
+        let last = null;
+        while (l.out.length && l.done < arrived) {
+          last = l.out.shift();
+          l.done++;
+          if (l.wire) l.wire--;
+          if (last.frame.length === this.poolSize && !last.shared && this.pool.length < 64) this.pool.push(last.frame);
+          last.frame = null;
+        }
+        if (!last) continue;
+        this.conf += last.pos - l.conf;
+        l.conf = last.pos;
+        l.seen = last.at;
+        l.moved = t;
+        if (!l.stuck) samples.push(last);
+        else if (!l.out.length) l.stuck = l.rescued = false;
+      }
+      if (this.flow) {
+        for (const f of samples) this.flow.sample(t, back, f.at, Math.max(f.at, f.wait), this.conf - f.conf, flying);
+        this.flow.delivered(back, this.conf - before, flying);
+      }
+      if (next > this.next) this.next = next;
+      if (this.conf > before || bytes > this.acked) this.lastAckAt = Date.now();
+      if (bytes > this.acked && bytes <= this.sent) this.acked = bytes;
+      this.pump();
+    }
+
+    /** While a batch is on its way, 20 times a second. */
+    check() {
+      if (this.stopped) return;
+      if (this.chan.dc.readyState !== 'open') {
+        this.stop(new QError('closed'));
+        return;
+      }
+      const t = performance.now();
+      if (this.flow) {
+        this.flow.lanes = this.usable();
+        const late = 250 + 3 * (this.flow.srtt || 200);
+        const stuck = [];
+        for (const l of this.lanes) {
+          const left = l.put - l.dc.bufferedAmount;
+          if (left > l.left) { // still sending new data (e.g. a new connection that starts slowly)
+            l.left = left;
+            l.moved = t;
+          }
+          if (l.stuck || !l.out.length || t - l.moved < late) continue;
+          // Stuck only if the others got frames through that were sent later (else the whole path is slow).
+          if (this.lanes.some((o) => o !== l && !o.stuck && o.dc.readyState === 'open' && o.seen > l.out[0].at + 50)) stuck.push(l);
+          else if (this.onAlone && !this.lanes.some((o) => o !== l && !o.stuck)) this.onAlone();
+        }
+        for (const l of stuck) {
+          l.stuck = true;
+          l.stuckAt = t;
+          this.flow.trouble();
+          this.rescue(l);
+        }
+        // After losing a lot at once, a connection repairs that one packet per round trip: a new one is faster.
+        const lame = this.onStuck && this.lanes.find((l) => l.i && l.stuck && t - l.stuckAt > 2000);
+        if (lame) this.onStuck(lame.i);
+      }
+      if (this.onSpeed && this.flow.w >= 256 << 10) this.onSpeed();
+      if (this.tight && t - this.tight > 1000 && this.onTight) this.onTight(t - this.tight);
+      this.pump();
+    }
+
+    /** Data has been on the way for too long without any sign of the receiver. */
+    stalled() {
+      return !this.stopped && (this.sent > this.acked || this.flying() > 0) && Date.now() - this.lastAckAt > T.STALL;
+    }
+
+    begin() {
+      if (this.flow) {
+        const t = performance.now();
+        if (this.flow.srtt) this.flow.rttMinAt = t; // (a pause is no reason to measure again right away)
+        this.flow.startRound(t);
+      }
+      clearInterval(this.timer);
+      this.timer = setInterval(() => this.check(), 50);
+    }
+
+    end() {
+      clearInterval(this.timer);
+      this.timer = null;
+      this.onSpeed = null;
+      this.onTight = null;
+      this.onStuck = null;
+      this.onAlone = null;
+      // The receiver has confirmed the whole batch: whatever is still on the way are repeats.
+      this.acked = this.sent;
+      for (const l of this.lanes) {
+        l.done += l.out.length;
+        l.conf = l.put;
+        l.out = [];
+        l.wire = 0;
+        l.stuck = l.rescued = false;
+      }
+    }
+
+    stop(err) {
+      if (this.stopped) return;
+      this.stopped = err || new QError('cancelled');
+      clearInterval(this.timer);
+      for (const l of this.lanes) {
+        l.dc.removeEventListener('bufferedamountlow', l.low);
+        l.out = [];
+      }
+      for (const f of this.queue) f.sent.reject(this.stopped);
+      this.queue = [];
+      this.wake();
+      if (this.onStop) this.onStop(this.stopped);
+    }
+  }
+
+  /** Reads a batch from {i, bytes} on, some blocks ahead of what is being sent. */
+  class BatchReader {
+    constructor(files, from, read) {
+      this.files = files;
+      this.read = read;
+      this.i = from.i;
+      this.off = from.bytes;
+      this.open = false;
+      this.items = [];
+      this.bytes = 0;
+    }
+
+    fill() {
+      while (this.i < this.files.length && this.items.length < 60 && this.bytes < X.READ_AHEAD) {
+        const file = this.files[this.i];
+        const i = this.i;
+        if (!this.open) {
+          this.open = true;
+          this.items.push({ t: 'file', i, off: this.off });
+        }
+        if (this.off < file.size) {
+          const off = this.off;
+          const end = Math.min(off + X.READ, file.size);
+          const block = this.read(file, off, end);
+          block.catch(() => {}); // reported when its turn comes
+          this.items.push({ t: 'block', i, off, size: end - off, block });
+          this.bytes += end - off;
+          this.off = end;
+        }
+        if (this.off >= file.size) {
+          this.items.push({ t: 'eof', i });
+          this.i++;
+          this.off = 0;
+          this.open = false;
+        }
+      }
+    }
+
+    next() {
+      this.fill();
+      const item = this.items.shift() || null;
+      if (item && item.size) {
+        this.bytes -= item.size;
+        this.fill();
+      }
+      return item;
+    }
+  }
+
+  class PacedOutgoing extends Outgoing {
+    constructor(chan, dc, chunk) {
+      super(chan, dc, chunk);
+      this.pipe = new Pipe(chan, chunk);
+      this.pipe.onStop = (err) => {
+        if (this.cancelled) return;
+        for (const id of Object.keys(this.batches)) this.batches[id].done.reject(err);
+      };
+      this.mayUseLanes = () => false;
+      this.routeRtt = () => 0;
+    }
+
+    stalled() {
+      return !this.cancelled && this.pipe.stalled();
+    }
+
+    async sendFiles(batch, from, before) {
+      const { files, view } = batch;
+      const { chan, pipe } = this;
+      const post = (msg, onSent) => chan.post(F_CONTROL, te.encode(JSON.stringify(msg)), onSent).catch(() => {});
+      const reader = new BatchReader(files, from, (file, off, end) => this.readBlock(file, off, end));
+      const left = batch.total - before;
+      const t0 = performance.now();
+      let batchSent = before;
+      if (pipe.flow) pipe.flow.hint(this.routeRtt());
+      pipe.begin();
+      if (pipe.flow && X.LANES > 1 && this.mayUseLanes()) this.useLanes(left >= X.LANES_FROM);
+      for (let item = reader.next(); item; item = reader.next()) {
+        const i = item.i;
+        if (item.t === 'file') {
+          post({ t: 'file', batch: batch.id, i, offset: item.off }, () => view.fileStart(i));
+        } else if (item.t === 'eof') {
+          post({ t: 'eof', batch: batch.id, i, size: files[i].size }, () => view.fileSent(i));
+        } else {
+          const block = await item.block;
+          for (let p = 0; p < block.length;) {
+            await pipe.space();
+            const piece = block.subarray(p, p + pipe.chunk());
+            p += piece.length;
+            batchSent += piece.length;
+            const fileBytes = item.off + p;
+            const allBytes = batchSent;
+            chan.post(F_DATA, piece, () => view.progress(i, fileBytes, allBytes)).catch(() => {});
+          }
+        }
+        if (pipe.stopped) throw pipe.stopped;
+      }
+      this.t0 = t0;
+      this.left = left;
+      await chan.post(F_CONTROL, te.encode(JSON.stringify({ t: 'end', batch: batch.id })));
+      view.allSent();
+    }
+
+    /** Open extra connections when they help. */
+    useLanes(big) {
+      const { pipe } = this;
+      const { flow } = pipe;
+      const lanes = this.chan.laneSet();
+      const open = (n) => lanes.open(n).catch((e) => Log.info('lanes', 'no extra connections', e && e.message));
+      const used = lanes.last;
+      let replaced = 0;
+      let aloneAt = 0;
+      if (big) {
+        // A big batch on a line that is fast enough to share. (Slow lines are easily filled by one.)
+        // Every connection starts slowly and speeds up once per round trip, so long distances get more.
+        pipe.onSpeed = () => {
+          pipe.onSpeed = null;
+          if (lanes.last === used) open(flow.rttMin > 100 ? X.LANES_MAX : X.LANES);
+        };
+        // The connections are full although the window has room: they lose packets, so share that among
+        // more of them. (Not so soon on slow lines, or when someone else seems to fill the line.)
+        pipe.onTight = (ms) => {
+          if (lanes.all.size >= X.LANES_MAX || flow.best > 12000) return;
+          const busy = flow.srtt > flow.rttMin + flow.slack() + 15;
+          if (ms < (flow.best < 1000 ? 4000 : busy ? 3000 : 1000)) return;
+          pipe.onSpeed = null;
+          if (lanes.last === used) {
+            open(X.LANES);
+            return;
+          }
+          Log.info('lanes', 'the line has room for more connections — opening ' + (X.LANES_MAX - lanes.all.size));
+          open(X.LANES_MAX - lanes.all.size);
+        };
+      }
+      pipe.onStuck = (i) => {
+        Log.info('lanes', 'connection ' + i + ' got stuck' + (replaced < 20 ? ' — replacing it' : ''));
+        lanes.drop(i);
+        if (replaced++ < 20) open(1);
+      };
+      // One connection that lost a lot at once needs seconds to repair that: a second one is faster.
+      pipe.onAlone = () => {
+        const t = performance.now();
+        if (lanes.all.size || t - aloneAt < 5000) return;
+        aloneAt = t;
+        Log.info('lanes', 'the connection got stuck — opening another one');
+        open(2);
+      };
+    }
+
+    /** The receiver has everything. */
+    finished() {
+      const { pipe, chan } = this;
+      const sec = (performance.now() - this.t0) / 1000;
+      if (this.left) {
+        Log.info('transfer', fmtBytes(this.left) + ' in ' + sec.toFixed(1) + ' s (' + fmtBytes(this.left / sec) + '/s)' + (pipe.flow
+          ? ' · connections ' + pipe.lanes.length + ' · round trip ' + Math.round(pipe.flow.rttMin) + ' ms · window ' + fmtBytes(pipe.flow.w) + (pipe.stats.rescued ? ' · sent again ' + pipe.stats.rescued : '')
+          : ''));
+      }
+      pipe.end();
+      if (chan.lanes) {
+        chan.sendUrgent({ t: 'lane-end' }).catch(() => {});
+        chan.lanes.clear();
+      }
+    }
+
+    cancel() {
+      super.cancel();
+      this.pipe.stop();
     }
   }
 
@@ -2193,13 +3388,20 @@
       const site = (location.host + location.pathname.replace(/index\.html$/, '')).replace(/\/$/, '');
       $('site-host').textContent = site;
       $('site-host-share').textContent = site;
+      // The log panel is filled when it is opened, and only kept up to date while it is.
       const logBox = $('log');
-      logBox.textContent = Log.lines.join('\n') + (Log.lines.length ? '\n' : '');
-      Log.sink = (line) => {
-        logBox.textContent += line + '\n';
-        if (logBox.textContent.length > 200000) logBox.textContent = logBox.textContent.slice(-150000);
+      const panel = logBox.closest('details');
+      const showLog = () => {
+        logBox.textContent = Log.lines.join('\n') + (Log.lines.length ? '\n' : '');
         logBox.scrollTop = logBox.scrollHeight;
       };
+      let logTimer = null;
+      Log.sink = () => {
+        if (!panel.open || logTimer) return;
+        logTimer = setTimeout(() => { logTimer = null; if (panel.open) showLog(); }, 200);
+      };
+      panel.addEventListener('toggle', () => { if (panel.open) showLog(); });
+      if (panel.open) showLog();
     },
 
     show(id, on) {
@@ -2346,27 +3548,36 @@
       const actions = el('div', 'file-actions');
       li.appendChild(actions);
       list.appendChild(li);
-      return { li, stat, fill, actions, size: f.size, done: 0 };
+      return { li, stat, fill, actions, size: f.size, done: 0, state: 'queued', width: '', text: '' };
     });
     const total = files.reduce((a, f) => a + f.size, 0);
     let doneBytes = 0;
     let lastT = 0;
     let lastB = 0;
     let speed = 0;
-    let dirty = false;
+    let paintTimer = null;
+    let paintedAt = 0;
     let finished = false;
+    const changed = new Set(); // rows to repaint
     if (group.scrollIntoView) group.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
 
+    // Repainting on every frame took a quarter of the CPU of a fast transfer:
+    // a few times a second is enough, and only the rows that changed.
     function paint() {
-      dirty = false;
+      paintTimer = null;
       if (finished) return;
-      rows.forEach((r) => {
-        const state = r.li.getAttribute('data-state');
-        const pct = r.size ? Math.min(100, (r.done / r.size) * 100) : (state === 'queued' ? 0 : 100);
-        r.fill.style.width = pct.toFixed(1) + '%';
-        if (state === 'active' && r.size) r.stat.textContent = Math.floor(pct) + '%';
+      paintedAt = performance.now();
+      changed.forEach((r) => {
+        const pct = r.size ? Math.min(100, (r.done / r.size) * 100) : (r.state === 'queued' ? 0 : 100);
+        const width = pct.toFixed(1) + '%';
+        if (width !== r.width) r.fill.style.width = r.width = width;
+        if (r.state === 'active' && r.size) {
+          const text = Math.floor(pct) + '%';
+          if (text !== r.text) r.stat.textContent = r.text = text;
+        }
       });
-      const now = performance.now();
+      changed.clear();
+      const now = paintedAt;
       if (!lastT) { lastT = now; lastB = doneBytes; }
       if (now - lastT >= 800) {
         const inst = ((doneBytes - lastB) / (now - lastT)) * 1000;
@@ -2379,38 +3590,69 @@
         (doneBytes < total && speed > 1 ? ' · ' + fmtBytes(speed) + '/s · ' + fmtDuration(left) + ' left' : '');
     }
 
-    function schedule() {
-      if (dirty) return;
-      dirty = true;
-      if (document.hidden) setTimeout(paint, 500);
-      else requestAnimationFrame(paint);
+    function schedule(r) {
+      if (r) changed.add(r);
+      if (paintTimer || finished) return;
+      const every = document.hidden ? 1000 : X.PAINT;
+      paintTimer = setTimeout(paint, Math.max(0, Math.min(every, paintedAt + every - performance.now())));
     }
 
     return {
       rows,
       setState(i, state, text) {
         const r = rows[i];
-        r.li.setAttribute('data-state', state);
+        if (r.state !== state) {
+          r.state = state;
+          r.li.setAttribute('data-state', state);
+        }
         if (state === 'done') r.done = r.size;
-        if (text) r.stat.textContent = text;
-        schedule();
+        if (text) r.stat.textContent = r.text = text;
+        schedule(r);
       },
       set(i, fileBytes, allBytes) {
-        rows[i].done = fileBytes;
+        const r = rows[i];
+        r.done = fileBytes;
         doneBytes = allBytes;
-        schedule();
+        schedule(r);
       },
       finish(text) {
         doneBytes = total;
         rows.forEach((r) => { r.fill.style.width = '100%'; });
         finished = true;
+        clearTimeout(paintTimer);
         summary.textContent = text;
       },
     };
   }
 
+  // Only the device that shares needs the QR code library: it is loaded when files are picked.
+  let qrLibrary = null;
+  function loadQr() {
+    if (typeof window.qrcode === 'function') return Promise.resolve();
+    qrLibrary = qrLibrary || new Promise((resolve) => {
+      const attempt = (left) => {
+        const s = document.createElement('script');
+        s.src = 'assets/qrcode.js?v=1.4.4';
+        s.onload = resolve;
+        s.onerror = () => {
+          s.remove();
+          if (left) setTimeout(() => attempt(left - 1), 1000);
+          else { qrLibrary = null; resolve(); }
+        };
+        document.head.appendChild(s);
+      };
+      attempt(2);
+    });
+    return qrLibrary;
+  }
+
   function renderQr(box, text) {
     box.textContent = '';
+    if (typeof window.qrcode === 'function') drawQr(box, text);
+    else loadQr().then(() => { if (S.shareUrl === text && !box.firstChild) drawQr(box, text); });
+  }
+
+  function drawQr(box, text) {
     if (typeof window.qrcode !== 'function') {
       box.appendChild(el('div', 'qr-fallback', 'QR code unavailable — use the link or code below.'));
       return;
@@ -2483,6 +3725,39 @@
     a.click();
     a.remove();
   }
+
+  // Received files go to the Downloads folder by themselves. Chrome silently ignores a page that
+  // starts more than 10 downloads within a second, so many small files are saved in groups.
+  const Saver = {
+    queue: [],
+    from: 0,
+    n: 0,
+    timer: null,
+    add(f) {
+      this.queue.push(f);
+      if (!this.timer) this.run();
+    },
+    run() {
+      this.timer = null;
+      const now = Date.now();
+      if (now - this.from > 1200) {
+        this.from = now;
+        this.n = 0;
+      }
+      while (this.queue.length && this.n < 8) {
+        const f = this.queue.shift();
+        this.n++;
+        saveFile(f);
+        if (f.dropped) setTimeout(() => URL.revokeObjectURL(f.url), 30000); // "Start over" was pressed meanwhile
+      }
+      if (this.queue.length) this.timer = setTimeout(() => this.run(), this.from + 1250 - now);
+      else if (S.phase === 'received' && !IOS) UI.status(savedText(), 'ok');
+    },
+  };
+
+  const savedText = () => (IOS ? 'All files received ✓ Tap “Save” to keep each one (or “Share” → Save to Photos / Files).'
+    : Saver.queue.length ? 'All files received ✓ Saving them to your Downloads folder — keep this page open a moment…'
+      : 'All files received ✓ They are in your Downloads folder.');
 
   // Keep the screen on while waiting/transferring (a locked phone pauses everything).
   const Wake = {
@@ -2630,6 +3905,7 @@
     const added = Array.prototype.slice.call(list || []).filter((f) => f && typeof f.size === 'number');
     if (!added.length) return;
     S.files = S.files.concat(added);
+    loadQr();
     Log.info('files', 'added ' + added.length + ' file(s), ' + fmtBytes(added.reduce((a, f) => a + f.size, 0)));
     if (IOS && added.some((f) => f.size > 1.5 * 1024 * 1024 * 1024)) {
       UI.banner('warn', 'Very large files (over ~1.5 GB) can fail on iPhone/iPad because Safari limits how much memory a page may use.');
@@ -2856,16 +4132,14 @@
         S.received.push(f);
         pl.setState(f.i, 'done', 'Received ✓');
         addSaveButtons(pl.rows[f.i], f);
-        if (!IOS) saveFile(f); // desktop & Android: straight to Downloads
+        if (!IOS) Saver.add(f); // desktop & Android: straight to Downloads
       },
       batchDone(batch) {
         S.recover.count = 0;
         pl.finish(fmtBytes(batch.total) + ' received ✓');
         setPhase('received');
         Wake.off();
-        UI.status(IOS
-          ? 'All files received ✓ Tap “Save” to keep each one (or “Share” → Save to Photos / Files).'
-          : 'All files received ✓ They are in your Downloads folder.', 'ok');
+        UI.status(savedText(), 'ok');
         updateShareAll();
       },
     };
@@ -3092,7 +4366,9 @@
       + ' · ' + (S.chunk >> 10) + ' KiB frames · peer QSend ' + info.peerApp);
     UI.enc(info.keyed ? 'Encrypted · verified' : 'Encrypted · compare symbols', true);
     if (S.mode === 'send') {
-      S.out = new Outgoing(S.chan, dc, S.chunk);
+      S.out = S.chan.level ? new PacedOutgoing(S.chan, dc, S.chunk) : new Outgoing(S.chan, dc, S.chunk);
+      S.out.mayUseLanes = () => !dc.isRelay && HAS_RTC && !FORCE_RELAY && !(S.route && S.route.relay);
+      S.out.routeRtt = () => (S.route && S.route.rtt) || 0;
       if (info.keyed) {
         if (!again) UI.verify('send-verify', info, true);
         S.localOk = true;
@@ -3595,12 +4871,15 @@
 
   async function resetAll() {
     if (S.chan && S.chan.state === 'ready') {
-      try { await Promise.race([S.chan.sendControl({ t: 'bye' }), new Promise((r) => setTimeout(r, 300))]); } catch (e) { /* ignore */ }
+      try { await Promise.race([S.chan.sendUrgent({ t: 'bye' }), new Promise((r) => setTimeout(r, 300))]); } catch (e) { /* ignore */ }
     }
     if (S.signal) S.signal.close(true);
     S.signal = null;
     teardown();
-    S.received.forEach((f) => { try { URL.revokeObjectURL(f.url); } catch (e) { /* ignore */ } });
+    S.received.forEach((f) => {
+      if (Saver.queue.indexOf(f) !== -1) f.dropped = true; // still to be saved
+      else URL.revokeObjectURL(f.url);
+    });
     Object.assign(S, {
       mode: null, files: [], received: [], code: null, secret: null, shareUrl: null,
       keyed: false, sas: null, localOk: false, peerOk: false, accepted: false, pastedSecret: null, route: null,
@@ -3812,7 +5091,7 @@
       maybeCheckForUpdate();
     });
     window.addEventListener('beforeunload', (e) => {
-      if (S.sending || S.phase === 'receiving') {
+      if (S.sending || S.phase === 'receiving' || Saver.queue.length) {
         e.preventDefault();
         e.returnValue = '';
       }
@@ -3821,7 +5100,7 @@
     // (instead of it waiting for a reconnect that will never come).
     window.addEventListener('pagehide', () => {
       if (!S.mode || !S.signal || ['ended', 'error'].indexOf(S.phase) !== -1) return;
-      if (S.chan && S.chan.state === 'ready') S.chan.sendControl({ t: 'bye' }).catch(() => {});
+      if (S.chan && S.chan.state === 'ready') S.chan.sendUrgent({ t: 'bye' }).catch(() => {});
       S.signal.close(true);
     });
     window.addEventListener('pageshow', (e) => {
@@ -3935,7 +5214,8 @@
   window.__qsend = {
     version: VERSION,
     state: () => ({ mode: S.mode, phase: S.phase, code: S.code, keyed: S.keyed, sas: S.sas, chunk: S.chunk, p2p: isP2POpen(), relay: !!S.relay, queued: S.files.length, received: S.received.length, reconnects: S.recover.count, confirmed: S.confirmed,
-      bytes: S.mode === 'recv' ? (S.inc && S.inc.batch ? S.inc.batch.received : 0) : (S.out ? S.out.sent : 0) }),
+      level: S.chan ? S.chan.level : null, lanes: S.chan && S.chan.lanes ? S.chan.lanes.count() : 0,
+      bytes: S.mode === 'recv' ? (S.inc && S.inc.batch ? S.inc.batch.received : 0) : (S.out ? (S.out.pipe || S.out).sent : 0) }),
     log: () => Log.lines.slice(),
     debug: {
       shareUrl: () => S.shareUrl,
@@ -3948,6 +5228,14 @@
       // Break the direct (WebRTC) connection: both devices see it close.
       killDirect() {
         if (S.link && S.link.dc) S.link.dc.close();
+      },
+      pipe: () => S.out && S.out.pipe,
+      // Break one of the extra connections of a big batch.
+      killLane() {
+        const lanes = S.chan && S.chan.lanes;
+        const l = lanes && Array.from(lanes.all.values()).find((x) => x.open);
+        if (l) l.dc.close();
+        return !!l;
       },
       // From now on, ignore everything that arrives over the current connection (a silent dead link).
       blackhole() {

@@ -323,6 +323,7 @@ export class SessionStore {
     this.seen = { sender: 0, receiver: 0 }; // last HTTP request per role
     this.endedReason = null;                // why the room ended (kept in memory only)
     this.relay = null;                      // server relay state (memory only, see relayState)
+    this.alarmAt = null;                    // when the alarm is set for, once known
     try {
       ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
     } catch (e) { /* older runtimes: pings just wake the object */ }
@@ -455,9 +456,11 @@ export class SessionStore {
     // 2) A device that dropped its connection comes back.
     if (token) {
       if (!this.authorized(room, role, token)) return rejectSocket(MSG.badToken, 'bad-token');
-      room.idleSince = null;
-      await this.putRoom(room);
-      await this.armAlarm(room);
+      if (room.idleSince) {
+        room.idleSince = null;
+        await this.putRoom(room);
+        await this.armAlarm(room);
+      }
       // Hand over what arrived while it was away (signaling only; presence news is stale by now).
       const box = await this.getMail(role);
       const pending = box.items.filter((i) => i.msg && (SIGNALING_TYPES.indexOf(i.msg.type) !== -1 || RELAY_NOTICES.indexOf(i.msg.type) !== -1 || CLASSIC_NOTICES.indexOf(i.msg.type) !== -1)).map((i) => i.msg);
@@ -705,8 +708,9 @@ export class SessionStore {
       const after = Number(body.after) || 0;
       let box = await this.getMail(role);
       if (box.items.some((i) => i.seq <= after)) {
+        // In memory only: if the stored copy is ever read again, confirmed messages are skipped by number.
         box = { seq: box.seq, items: box.items.filter((i) => i.seq > after) };
-        await this.putMail(role, box);
+        this.mail[role] = box;
       }
       if (!box.items.length && body.wait !== 0) {
         await new Promise((resolve) => {
@@ -941,10 +945,13 @@ export class SessionStore {
   async armAlarm(room) {
     let at = room.expiresAt;
     if (room.idleSince) at = Math.min(at, room.idleSince + RESUME_GRACE_MS);
+    if (this.alarmAt === at) return; // already set (setting it again would count as another write)
     await this.ctx.storage.setAlarm(at);
+    this.alarmAt = at;
   }
 
   async alarm() {
+    this.alarmAt = null;
     const room = await this.getRoom();
     if (!room) return;
     const now = Date.now();
@@ -965,6 +972,7 @@ export class SessionStore {
     this.room = null;
     this.mail = {};
     this.endedReason = reason;
+    this.alarmAt = null;
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();
     for (const role of ['sender', 'receiver']) {

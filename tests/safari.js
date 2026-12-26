@@ -165,6 +165,27 @@ async function linkTransfer(sender, receiver, senderQuery) {
   return compare(picked.expected, await receiver.run(inPage.hashes));
 }
 
+/** Big enough for several connections side by side; must arrive intact, without a reconnect. */
+async function bigTransfer(sender, receiver) {
+  const specs = [{ name: 'big-with-safari.bin', size: 60 * 1024 * 1024 + 21 }];
+  await sender.open(BASE);
+  const picked = await sender.run(inPage.pick, specs);
+  await sender.run(inPage.click, 'create-btn');
+  const url = await sender.until(inPage.shareUrl, 'share link', 20000);
+  await receiver.open(BASE);
+  await receiver.run(inPage.capture);
+  await receiver.run(inPage.setHash, url.slice(url.indexOf('#')));
+  await sender.until(phaseIs(['linked']), 'sender to finish', 120000);
+  await receiver.until(phaseIs(['received']), 'receiver to finish', 120000);
+  compare(picked.expected, await receiver.run(inPage.hashes));
+  const lines = await sender.run(inPage.log);
+  const bad = lines.concat(await receiver.run(inPage.log)).filter((l) => /\[recover\]/.test(l));
+  if (bad.length) throw new Error('the connection broke on the way: ' + bad[0]);
+  const info = (lines.find((l) => /\[transfer\].*\/s\)/.test(l)) || '').replace(/^.*\[transfer\] /, '');
+  annotate('notice', `60 MB ${sender.name} to ${receiver.name}`, info);
+  return info;
+}
+
 /** No direct path from the sender (?ice=relay without a TURN server): the data must go through the server. */
 async function serverRelayTransfer(sender, receiver, senderQuery) {
   await linkTransfer(sender, receiver, senderQuery);
@@ -258,6 +279,8 @@ function compare(expected, got) {
     ['Chromium → Safari (link)', (c) => linkTransfer(c, safari)],
     ['Safari → Chromium (link)', (c) => linkTransfer(safari, c)],
     ['Chromium → Safari (typed code + symbols)', (c) => manualTransfer(c, safari)],
+    ['Chromium → Safari (60 MB)', (c) => bigTransfer(c, safari)],
+    ['Safari → Chromium (60 MB)', (c) => bigTransfer(safari, c)],
     // Like Brave on a PC (HTTPS fallback, no direct path) sending to an iPhone.
     ['Chromium over HTTPS → Safari, no direct path', (c) => serverRelayTransfer(c, safari, 'ice=relay&transport=http')],
     ['Safari → Chromium, no direct path', (c) => serverRelayTransfer(safari, c, 'ice=relay')],

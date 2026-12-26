@@ -7,9 +7,11 @@
  *   BASE=http://localhost:8080/ npm test       # use a server that is already running
  *   SIGNAL=ws://localhost:8787 npm test        # page from BASE, signaling via `wrangler dev`
  *   ONLY=link,manual npm test                  # run some scenarios
+ *   PARALLEL=2 npm test                        # in two groups side by side (each on its own ports)
  *   SENDER=webkit RECEIVER=chromium npm test   # cross-browser (chromium | firefox | webkit)
  *
  * Scenarios: link, manual, more, resume, bye, http, mixed, fallback, flaky, lostjoin,
+ *            lanes, lanebreak, older, manyfiles, leak,
  *            relay, srelay, srelayhttp, srelaymixed, srelayrecv,
  *            healdirect, healsend, healrecv, healmixed, healstall, healfirst, healmanual,
  *            nortc, nortcrecv, noaddr,
@@ -34,6 +36,7 @@ const PORT = Number(process.env.PORT || 8090);
 const BASE = process.env.BASE || `http://localhost:${PORT}/`;
 const SIGNAL = process.env.SIGNAL || '';
 const ONLY = (process.env.ONLY || '').split(',').map((s) => s.trim()).filter(Boolean);
+const SHARD = (process.env.SHARD || '').split('/').map(Number); // "2/3": every third scenario, from the second on
 const VERBOSE = !!process.env.VERBOSE;
 const OLD_SITE = process.env.OLD_SITE || ''; // folder with the 1.x site, for the "sw" scenario
 const SENDER = process.env.SENDER || 'chromium';
@@ -972,6 +975,160 @@ const scenarios = {
     assertClean([s, r]);
   },
 
+  // A big batch goes over several connections, which are closed again when it is done.
+  async lanes() {
+    const first = [makeFile('big.bin', 60 * 1024 * 1024 + 11), makeFile('small.txt', 99)];
+    const second = [makeFile('again.bin', 24 * 1024 * 1024 + 3)];
+    const s = await peer('sender', 'sender');
+    const r = await peer('receiver', 'receiver');
+    const link = await startSender(s, first, null, true);
+    await r.page.goto(link);
+    const several = () => s.page.waitForFunction(() => window.__qsend.state().lanes >= 2 || window.__qsend.state().relay, null, { timeout: 30000 });
+    await several();
+    await waitPhase(s, ['linked']);
+    await waitPhase(r, ['received']);
+    await checkDownloads(r, first, 'lanes-1');
+    await expectDirect([s, r]);
+    for (const p of [s, r]) {
+      const st = await state(p);
+      if (st.level !== 1) throw new Error(p.name + ' does not use numbered frames: ' + JSON.stringify(st));
+      await p.page.waitForFunction(() => window.__qsend.state().lanes === 0, null, { timeout: 5000 }).catch(() => { throw new Error(p.name + ' left extra connections open'); });
+    }
+    await s.page.setInputFiles('#file-input', second.map((f) => f.path));
+    await s.page.click('#send-more-btn');
+    await several();
+    await r.page.waitForFunction(() => window.__qsend.state().received === 3, null, { timeout: TIMEOUT });
+    await checkDownloads(r, second, 'lanes-2');
+    const speed = (await logOf(s)).filter((l) => /connections \d/.test(l)).map((l) => l.replace(/^.*\[transfer\] /, ''));
+    log('    ' + speed.join('\n    '));
+    assertClean([s, r]);
+    await s.ctx.close();
+    await r.ctx.close();
+  },
+
+  // Extra connections break in the middle: the others take over at once, without a reconnect.
+  async lanebreak() {
+    const files = [makeFile('lane-break.bin', 160 * 1024 * 1024 + 5)];
+    const s = await peer('sender', 'sender');
+    const r = await peer('receiver', 'receiver');
+    const link = await startSender(s, files, null, true);
+    await r.page.goto(link);
+    await waitBytes(r, 8 << 20);
+    let broken = 0;
+    for (const p of [s, r, s]) {
+      if (await p.page.evaluate(() => window.__qsend.debug.killLane())) broken++;
+      await sleep(100);
+    }
+    await waitPhase(s, ['linked', 'error', 'ended']);
+    await waitPhase(r, ['received', 'error', 'ended']);
+    await checkDownloads(r, files, 'lanebreak');
+    const lines = (await logOf(s)).concat(await logOf(r));
+    if (lines.some((l) => /\[recover\]/.test(l))) throw new Error('the whole connection was replaced');
+    if (!broken && !(await state(s)).relay) throw new Error('there was no extra connection to break');
+    assertClean([s, r]);
+    log(`    broke ${broken} connections on the way`);
+    await s.ctx.close();
+    await r.ctx.close();
+  },
+
+  // One device still runs an older QSend: everything goes the way it did there.
+  async older() {
+    for (const [who, relay] of [['receiver', false], ['sender', false], ['receiver', true]]) {
+      const files = [makeFile('older.bin', 12 * 1024 * 1024 + 1), makeFile('older-empty.txt', 0)];
+      const s = await peer('sender', 'sender');
+      const r = await peer('receiver', 'receiver');
+      const base = relay ? withQuery(pageUrl, 'ice=relay') : pageUrl;
+      const link = await startSender(s, files, who === 'sender' ? withQuery(base, 'level=0') : base);
+      const u = new URL(link);
+      u.searchParams.delete('level');
+      await r.page.goto(who === 'receiver' ? withQuery(u.toString(), 'level=0') : u.toString());
+      await waitPhase(s, ['linked']);
+      await waitPhase(r, ['received']);
+      await checkDownloads(r, files, 'older-' + who + (relay ? '-relay' : ''));
+      if ((await state(s)).level !== 0 || (await state(r)).level !== 0) throw new Error('expected the older way of sending');
+      if (relay && !(await state(s)).relay) throw new Error('expected the server relay');
+      assertClean([s, r].filter((p) => !(relay && /firefox/.test(p.name)))); // (Firefox reports the blocked direct path as an error)
+      await s.ctx.close();
+      await r.ctx.close();
+    }
+  },
+
+  // Many small files: a list too long for one message, and more downloads than Chrome lets a page start at once.
+  async manyfiles() {
+    const files = [];
+    for (let i = 0; i < 25; i++) files.push(makeFile(String(i).padStart(3, '0') + '-' + 'long name '.repeat(16) + '.txt', (i * 137) % 3000));
+    const s = await peer('sender', 'sender');
+    const r = await peer('receiver', 'receiver');
+    const link = await startSender(s, files, withQuery(pageUrl, 'long=2000'), true);
+    const t = Date.now();
+    await r.page.goto(link);
+    await waitPhase(s, ['linked']);
+    await waitPhase(r, ['received']);
+    const ms = Date.now() - t;
+    await checkDownloads(r, files, 'manyfiles');
+    if (ms > 15000) throw new Error('25 small files took ' + ms + ' ms');
+    assertClean([s, r]);
+    await s.ctx.close();
+    await r.ctx.close();
+  },
+
+  // Many transfers in the same two tabs: nothing may pile up (connections, buffers, page elements).
+  async leak() {
+    if (SENDER !== 'chromium' || RECEIVER !== 'chromium') { log('    skipped (needs Chromium on both sides)'); return; }
+    const file = makeFile('leak.bin', 10 * 1024 * 1024);
+    const s = await peer('sender', 'sender');
+    const r = await peer('receiver', 'receiver');
+    for (const p of [s, r]) {
+      await p.page.goto(pageUrl);
+      p.cdp = await p.ctx.newCDPSession(p.page);
+      await p.cdp.send('Performance.enable');
+    }
+    const alive = async (p, cls) => {
+      const proto = (await p.cdp.send('Runtime.evaluate', { expression: cls + '.prototype' })).result.objectId;
+      const { objects } = await p.cdp.send('Runtime.queryObjects', { prototypeObjectId: proto });
+      return (await p.cdp.send('Runtime.callFunctionOn', { objectId: objects.objectId, functionDeclaration: 'function () { return this.length; }', returnByValue: true })).result.value;
+    };
+    const measure = async (p) => {
+      for (let i = 0; i < 3; i++) {
+        await p.cdp.send('HeapProfiler.collectGarbage');
+        await sleep(100);
+      }
+      const m = Object.fromEntries((await p.cdp.send('Performance.getMetrics')).metrics.map((x) => [x.name, x.value]));
+      return { elements: m.Nodes, listeners: m.JSEventListeners, channels: await alive(p, 'RTCDataChannel'), buffers: await alive(p, 'ArrayBuffer'), sockets: await alive(p, 'WebSocket'), connections: await alive(p, 'RTCPeerConnection'), heap: m.JSHeapUsedSize };
+    };
+    const cycle = async () => {
+      await s.page.setInputFiles('#file-input', file.path);
+      await s.page.click('#create-btn');
+      await waitPhase(s, ['waiting'], 20000);
+      const hash = new URL(await s.page.evaluate(() => window.__qsend.debug.shareUrl())).hash;
+      await r.page.evaluate((h) => { location.hash = h; }, hash);
+      await waitPhase(r, ['received']);
+      await waitPhase(s, ['linked']);
+      await s.page.click('#reset-btn');
+      await waitPhase(r, ['ended', 'idle']);
+      if ((await state(r)).phase !== 'idle') await r.page.click('#reset-btn');
+      await waitPhase(s, ['idle']);
+      await waitPhase(r, ['idle']);
+    };
+    for (let i = 0; i < 3; i++) await cycle();
+    const before = [await measure(s), await measure(r)];
+    for (let i = 0; i < 9; i++) await cycle();
+    const after = [await measure(s), await measure(r)];
+    [s, r].forEach((p, i) => {
+      const [a, b] = [before[i], after[i]];
+      const grown = [];
+      for (const k of ['elements', 'listeners']) if (b[k] > a[k] + 20) grown.push(`${k} ${a[k]} → ${b[k]}`);
+      for (const k of ['channels', 'buffers', 'sockets']) if (b[k] > a[k] + 3) grown.push(`${k} ${a[k]} → ${b[k]}`);
+      if (b.connections > a.connections + 12) grown.push(`connections ${a.connections} → ${b.connections}`); // Chrome keeps a few closed ones for a while
+      if (b.heap > a.heap + 3e6) grown.push(`memory ${(a.heap / 1e6).toFixed(1)} → ${(b.heap / 1e6).toFixed(1)} MB`);
+      if (grown.length) throw new Error(p.name + ' keeps things after 9 more transfers: ' + grown.join(', '));
+    });
+    log(`    after 12 transfers: ${after.map((m) => `${m.connections} connections, ${m.channels} channels, ${m.buffers} buffers, ${(m.heap / 1e6).toFixed(1)} MB`).join(' | ')}`);
+    assertClean([s, r]);
+    await s.ctx.close();
+    await r.ctx.close();
+  },
+
   // ── Self-healing: each of these breaks a running transfer on purpose ──
 
   // The direct connection breaks in the middle of a file: QSend reconnects
@@ -1239,7 +1396,31 @@ const scenarios = {
 
 // ── Runner ────────────────────────────────────────────────────────
 
+/** PARALLEL=n: n copies of this script, each with a part of the scenarios. */
+async function parallel(n) {
+  const t = Date.now();
+  const codes = await Promise.all(Array.from({ length: n }, (_, k) => new Promise((resolve) => {
+    const child = spawn(process.execPath, [__filename], {
+      env: Object.assign({}, process.env, { PARALLEL: '', SHARD: `${k + 1}/${n}`, PORT: String(PORT + 100 * k) }),
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    let rest = '';
+    child.stdout.on('data', (d) => { // whole lines only, so the groups don't mix within one
+      const lines = (rest + d).split('\n');
+      rest = lines.pop();
+      if (lines.length) process.stdout.write(lines.join('\n') + '\n');
+    });
+    child.on('close', (code) => {
+      if (rest) log(rest);
+      resolve(code);
+    });
+  })));
+  log(`${n} groups in ${Math.round((Date.now() - t) / 1000)} s: ${codes.every((c) => c === 0) ? 'all passed' : 'FAILED'}`);
+  process.exit(codes.every((c) => c === 0) ? 0 : 1);
+}
+
 (async () => {
+  if (Number(process.env.PARALLEL) > 1 && !process.env.BASE) return parallel(Number(process.env.PARALLEL));
   let server = null;
   if (!process.env.BASE) {
     server = spawn(process.execPath, [path.join(ROOT, 'server', 'index.js')], {
@@ -1267,7 +1448,8 @@ const scenarios = {
       log(`  (${name} is not installed — scenarios that need it are skipped)`);
     }
   }
-  const names = ONLY.length ? ONLY : Object.keys(scenarios);
+  let names = ONLY.length ? ONLY : Object.keys(scenarios);
+  if (SHARD[1]) names = names.filter((_, i) => i % SHARD[1] === SHARD[0] - 1);
   const ver = (n) => n + ' ' + browsers[n].version();
   log(`QSend e2e · ${ver(SENDER)} → ${ver(RECEIVER)} · page ${pageUrl}${SIGNAL ? ' · signaling ' + SIGNAL : ''}`);
 
@@ -1299,7 +1481,7 @@ const scenarios = {
   for (const name of names) {
     const t = Date.now();
     activePeers = [];
-    if (missing.length && ['link', 'manual', 'more', 'resume', 'bye', 'http', 'mixed', 'fallback', 'flaky', 'lostjoin', 'relay', 'srelay', 'srelayhttp', 'srelaymixed', 'srelayrecv', 'healdirect', 'healsend', 'healrecv', 'healmixed', 'healstall', 'healfirst', 'healmanual', 'nortc', 'nortcrecv', 'noaddr', 'iphone'].indexOf(name) !== -1) {
+    if (missing.length && ['link', 'manual', 'more', 'resume', 'bye', 'http', 'mixed', 'fallback', 'flaky', 'lostjoin', 'relay', 'srelay', 'srelayhttp', 'srelaymixed', 'srelayrecv', 'lanes', 'lanebreak', 'older', 'manyfiles', 'leak', 'healdirect', 'healsend', 'healrecv', 'healmixed', 'healstall', 'healfirst', 'healmanual', 'nortc', 'nortcrecv', 'noaddr', 'iphone'].indexOf(name) !== -1) {
       log(`  - ${name} skipped (no WebRTC in ${missing.join(', ')})`);
       continue;
     }
